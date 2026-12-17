@@ -477,6 +477,8 @@ int main(int argc, char ** argv) {
             std::printf("direct_io_stats bytes_ssd=%llu io_ms=%.1f\n", (unsigned long long) st.bytes_ssd, st.io_ms);
             std::printf("spec_stats issued=%llu committed=%llu wasted=%llu\n",
                         (unsigned long long) st.spec_issued, (unsigned long long) st.spec_committed, (unsigned long long) st.spec_wasted);
+            std::printf("ra_stats served=%llu fallbacks=%llu bytes_read=%llu\n",
+                        (unsigned long long) st.ra_served, (unsigned long long) st.ra_fallbacks, (unsigned long long) st.ra_bytes_read);
         }
     }
 #endif

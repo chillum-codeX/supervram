@@ -6,8 +6,8 @@
 4. Cold-cache short runs copy several GiB and look slower than mmap; warmed llama-bench decode is the fairer comparison.
 5. Linux page cache is not a hard RAM budget. mmap/cache minimize eager reads but do not cap system RAM.
 6. BAR1 is 256 MiB; Resizable BAR is not in effect. Idle PCIe is gen2 x16.
-7. CUDA graphs were disabled for bring-up (`GGML_CUDA_DISABLE_GRAPHS=1`).
-8. No prefetch, no double-buffered staging ring (one pinned staging buffer, synchronized before reuse), no llama-server cache metrics.
+7. CUDA graphs were disabled for bring-up (`GGML_CUDA_DISABLE_GRAPHS=1`). *Update (patch 0011/0012 review):* no script sets this anymore, and the overnight logs show graphs active and reused (e.g. `bench/G-exact-run2.err`: 591,600 graph reuses vs 962 captures), so this is no longer a limitation.
+8. No prefetch, no double-buffered staging ring (one pinned staging buffer, synchronized before reuse), no llama-server cache metrics. *Update:* patch 0011 (opt-in) pipelines the H2D copy of each missed expert behind the remaining reads, and patch 0012 (opt-in) reads prompt-batch weights ahead into a pinned buffer ring; neither is measured on the GPU yet (`docs/IO_PIPELINE_AND_READAHEAD.md`).
 9. Cross-framework throughput comparisons still require matching quantization, context, batch and output length.
 10. Early `svram-verify` decode timings (before the `llama_synchronize` fix) were inflated; only the 256-token sweep in `results/rtx3090/ablations-long/` and `llama-bench` numbers are valid.
 11. The ablation covers decode at `-ub 1` from a warm page cache with 3 repetitions and one prompt; long contexts and prompt processing are not covered.

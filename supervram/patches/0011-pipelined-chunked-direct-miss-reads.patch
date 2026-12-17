@@ -1,0 +1,341 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index b6be419..833067e 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -834,6 +834,9 @@ struct ggml_expert_io_pool {
+     size_t                   pending = 0;
+     bool                     stop    = false;
+     std::atomic<int>         failed{0};
++    // run_streamed(): (job index, read ok) in completion order, so the caller can act on each job as it lands
++    bool                     streaming = false;
++    std::vector<std::pair<size_t, bool>> completed;
+ 
+     explicit ggml_expert_io_pool(int n_threads) {
+         for (int i = 0; i < n_threads; i++) {
+@@ -864,20 +867,26 @@ struct ggml_expert_io_pool {
+     void loop() {
+         for (;;) {
+             ggml_expert_io_job job;
++            size_t idx;
+             {
+                 std::unique_lock<std::mutex> lock(m);
+                 cv_work.wait(lock, [this] { return stop || next < queue.size(); });
+                 if (stop) {
+                     return;
+                 }
+-                job = queue[next++];
++                idx = next++;
++                job = queue[idx];
+             }
+-            if (!read_full(job)) {
++            const bool ok = read_full(job);
++            if (!ok) {
+                 failed = 1;
+             }
+             {
+                 std::lock_guard<std::mutex> lock(m);
+-                if (--pending == 0) {
++                if (streaming) {
++                    completed.emplace_back(idx, ok);
++                }
++                if (--pending == 0 || streaming) {
+                     cv_done.notify_all();
+                 }
+             }
+@@ -894,6 +903,37 @@ struct ggml_expert_io_pool {
+         cv_done.wait(lock, [this] { return pending == 0; });
+         return failed == 0;
+     }
++    // like run(), but calls on_done(job index) on the calling thread as soon as each job has been read successfully,
++    // while the remaining reads are still in flight (SVRAM_IO_PIPELINE: issue the H2D copy of an expert as soon as it
++    // lands instead of after the whole batch). Returns false if any read failed.
++    template <typename F>
++    bool run_streamed(std::vector<ggml_expert_io_job> && jobs, F && on_done) {
++        std::unique_lock<std::mutex> lock(m);
++        failed    = 0;
++        queue     = std::move(jobs);
++        next      = 0;
++        pending   = queue.size();
++        streaming = true;
++        completed.clear();
++        const size_t total = queue.size();
++        cv_work.notify_all();
++        size_t seen = 0;
++        std::vector<std::pair<size_t, bool>> batch;
++        while (seen < total) {
++            cv_done.wait(lock, [&] { return completed.size() > seen; });
++            batch.assign(completed.begin() + (std::ptrdiff_t) seen, completed.end());
++            seen = completed.size();
++            lock.unlock();
++            for (const auto & c : batch) {
++                if (c.second) {
++                    on_done(c.first);
++                }
++            }
++            lock.lock();
++        }
++        streaming = false;
++        return failed == 0;
++    }
+ };
+ #endif
+ 
+@@ -983,6 +1023,8 @@ struct ggml_backend_sched_expert_cache {
+     int      io_threads     = 8;
+     ggml_backend_sched_expert_scheduler scheduler = GGML_SCHED_EXPERT_SCHEDULER_OFF; // ASS: classic/direct-io tier only, see SVRAM_SCHEDULER
+     size_t   staging_bytes  = 128u << 20;
++    bool     io_pipeline    = false;            // SVRAM_IO_PIPELINE=1: issue each missed expert's H2D copy as soon as its read lands
++    size_t   io_chunk_bytes = 0;                // SVRAM_IO_CHUNK_KIB: split each expert read into chunks of this size (0 = one read per expert)
+     bool     staging_busy   = false;            // async copies from the staging buffer may still be in flight
+     uint8_t * staging       = nullptr;          // 4 KiB aligned view into staging_buf (or into staging_heap)
+     ggml_backend_buffer_t staging_buf = nullptr;
+@@ -1842,7 +1884,10 @@ static bool ggml_backend_sched_expert_cache_read_direct(
+ 
+         std::vector<ggml_expert_io_job> jobs;
+         std::vector<size_t> pos(n), head(n);
++        std::vector<size_t> job_miss;   // job -> miss index within this batch
++        std::vector<int>    remaining(n, 0); // chunks of each miss still in flight (SVRAM_IO_PIPELINE)
+         jobs.reserve(n);
++        job_miss.reserve(n);
+         size_t cur = 0;
+         for (size_t k = 0; k < n; k++) {
+             const ggml_expert_miss & m = misses[i0 + k];
+@@ -1850,21 +1895,23 @@ static bool ggml_backend_sched_expert_cache_read_direct(
+             const uint64_t off = et.src_offset + (uint64_t) m.expert * et.expert_size;
+             const uint64_t a   = off & ~(uint64_t) (align - 1);
+             const uint64_t end = (off + et.expert_size + align - 1) & ~(uint64_t) (align - 1);
++            const uint64_t need_end = off + et.expert_size; // bytes past this may lie beyond EOF
+             pos[k]  = cur;
+             head[k] = (size_t) (off - a);
+-            jobs.push_back({ et.src_fd, cache->staging + cur, a, (size_t) (end - a), head[k] + et.expert_size });
++            // one read per expert (default), or chunks of io_chunk_bytes so a single miss keeps several reads in flight
++            const uint64_t chunk = cache->io_chunk_bytes > 0 ? cache->io_chunk_bytes : end - a;
++            for (uint64_t p = a; p < end; p += chunk) {
++                const size_t len  = (size_t) std::min<uint64_t>(chunk, end - p);
++                const size_t need = need_end > p ? (size_t) std::min<uint64_t>(len, need_end - p) : 0;
++                jobs.push_back({ et.src_fd, cache->staging + cur + (size_t) (p - a), p, len, need });
++                job_miss.push_back(k);
++                remaining[k]++;
++            }
+             cache->stats.bytes_ssd += end - a;
+             cur += stride_of(m);
+         }
+ 
+-        const int64_t t_io = ggml_time_us();
+-        if (!cache->pool->run(std::move(jobs))) {
+-            GGML_LOG_ERROR("%s: expert cache: direct read failed for %s\n", __func__, misses[i0].et->weight->name);
+-            return false;
+-        }
+-        cache->stats.io_ms += (ggml_time_us() - t_io) / 1000.0;
+-
+-        for (size_t k = 0; k < n; k++) {
++        auto issue_copy = [&](size_t k) {
+             const ggml_expert_miss & m = misses[i0 + k];
+             // this function is shared by two callers: live in-graph misses (a real slots_view is bound, and the
+             // compute graph's MUL_MAT_ID node depends on that exact tensor object -- asserted elsewhere as
+@@ -1874,6 +1921,31 @@ static bool ggml_backend_sched_expert_cache_read_direct(
+             // it, since both handles alias the same memory once a graph exists.
+             ggml_backend_tensor_set_async(split_backend, m.et->slots_view ? m.et->slots_view : m.et->slots_persist,
+                 cache->staging + pos[k] + head[k], (size_t) m.slot * m.et->expert_size, m.et->expert_size);
++        };
++
++        const int64_t t_io = ggml_time_us();
++        bool ok;
++        if (cache->io_pipeline) {
++            // copy each expert to its slot as soon as all of its chunks have landed; the other reads keep going
++            ok = cache->pool->run_streamed(std::move(jobs), [&](size_t j) {
++                const size_t k = job_miss[j];
++                if (--remaining[k] == 0) {
++                    issue_copy(k);
++                }
++            });
++        } else {
++            ok = cache->pool->run(std::move(jobs));
++        }
++        if (!ok) {
++            GGML_LOG_ERROR("%s: expert cache: direct read failed for %s\n", __func__, misses[i0].et->weight->name);
++            return false;
++        }
++        cache->stats.io_ms += (ggml_time_us() - t_io) / 1000.0;
++
++        if (!cache->io_pipeline) {
++            for (size_t k = 0; k < n; k++) {
++                issue_copy(k);
++            }
+         }
+         cache->staging_busy = true;
+         i0 += n;
+@@ -3941,6 +4013,13 @@ void ggml_backend_sched_set_expert_cache(ggml_backend_sched_t sched, const struc
+     } else if (const char * env = getenv("SVRAM_STAGING_MIB")) {
+         sched->expert_cache->staging_bytes = (size_t) std::max(1, atoi(env)) << 20;
+     }
++    if (const char * env = getenv("SVRAM_IO_PIPELINE")) {
++        sched->expert_cache->io_pipeline = atoi(env) != 0;
++    }
++    if (const char * env = getenv("SVRAM_IO_CHUNK_KIB")) {
++        const long kib = std::max(0L, atol(env));
++        sched->expert_cache->io_chunk_bytes = kib > 0 ? (((size_t) kib << 10) + 4095) & ~(size_t) 4095 : 0; // 4 KiB multiple (O_DIRECT)
++    }
+ #endif
+ }
+ 
+diff --git a/tests/test-expert-cache.cpp b/tests/test-expert-cache.cpp
+index dd0155f..20172ce 100644
+--- a/tests/test-expert-cache.cpp
++++ b/tests/test-expert-cache.cpp
+@@ -26,8 +26,14 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <string>
+ #include <vector>
+ 
++#if defined(__linux__)
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
+ namespace {
+ 
+ // identifies whether a fake buffer-type/device plays the "host" (CPU-typed, weight owning)
+@@ -274,11 +280,11 @@ struct fixture {
+     ggml_tensor *  w = nullptr;
+     ggml_backend_buffer_t w_buffer = nullptr;
+ 
+-    static constexpr int64_t cols     = 4;
+-    static constexpr int64_t rows     = 3;
+-    static constexpr int64_t n_expert = 6;
++    const int64_t cols;
++    const int64_t rows;
++    const int64_t n_expert;
+ 
+-    fixture() {
++    explicit fixture(int64_t cols_ = 4, int64_t rows_ = 3, int64_t n_expert_ = 6) : cols(cols_), rows(rows_), n_expert(n_expert_) {
+         host_buft.iface.get_name      = fake_buft_name;
+         host_buft.iface.alloc_buffer  = fake_buft_alloc_buffer;
+         host_buft.iface.get_alignment = fake_buft_get_alignment;
+@@ -345,7 +351,7 @@ struct fixture {
+         ggml_free(ctx_model);
+     }
+ 
+-    ggml_backend_sched_t new_sched(int n_slots_min) {
++    ggml_backend_sched_t new_sched(int n_slots_min, bool direct_io = false) {
+         const size_t expert_size = (size_t) (cols * rows) * sizeof(float);
+         ggml_backend_t backends[2] = { &dev_backend, &host_backend };
+         ggml_backend_buffer_type_t bufts[2] = { &dev_buft, &host_buft };
+@@ -355,6 +361,8 @@ struct fixture {
+         xc_params.capacity_bytes = (size_t) n_slots_min * expert_size;
+         xc_params.policy         = GGML_SCHED_EXPERT_CACHE_LRU;
+         xc_params.n_slots_min    = n_slots_min;
++        xc_params.direct_io      = direct_io ? 1 : 0;
++        xc_params.io_threads     = 3;
+         ggml_backend_sched_set_expert_cache(sched, &xc_params);
+ 
+         return sched;
+@@ -579,6 +587,97 @@ void test_gate_observe_without_pending_is_noop() {
+     GGML_ASSERT(gate.confidence_of(0, 5) == 1.0);
+ }
+ 
++// ---- direct I/O read path (patch 0011: SVRAM_IO_PIPELINE / SVRAM_IO_CHUNK_KIB) ----
++//
++// Misses read with O_DIRECT from a real file must give exactly the same outputs and the same
++// hit/miss/eviction statistics as the plain host-memory path. The weight is written behind a
++// 1000-byte header so that no expert starts on a 4 KiB boundary (exercises the head/tail
++// alignment handling), and experts are 32 KiB so that a 4 KiB chunk size really splits every
++// expert into several reads that complete out of order across the I/O threads.
++
++#if defined(__linux__)
++struct direct_case_result {
++    std::vector<std::vector<float>> outs;
++    ggml_backend_sched_expert_cache_stats stats;
++};
++
++direct_case_result run_direct_case(fixture & fx, bool direct, const char * pipeline, const char * chunk_kib,
++                                   const std::vector<std::vector<int32_t>> & steps) {
++    if (pipeline)  { setenv("SVRAM_IO_PIPELINE", pipeline, 1); }  else { unsetenv("SVRAM_IO_PIPELINE"); }
++    if (chunk_kib) { setenv("SVRAM_IO_CHUNK_KIB", chunk_kib, 1); } else { unsetenv("SVRAM_IO_CHUNK_KIB"); }
++    ggml_backend_sched_t sched = fx.new_sched(/*n_slots_min=*/3, direct);
++    unsetenv("SVRAM_IO_PIPELINE");
++    unsetenv("SVRAM_IO_CHUNK_KIB");
++
++    direct_case_result r;
++    for (const auto & ids_vals : steps) {
++        step_result step = run_step(sched, fx.w, fx.cols, fx.rows, ids_vals);
++        GGML_ASSERT(step.status == GGML_STATUS_SUCCESS);
++        for (size_t s = 0; s < ids_vals.size(); ++s) {
++            for (int64_t j = 0; j < fx.rows; ++j) {
++                if ((double) step.out[s * (size_t) fx.rows + (size_t) j] != expected_row_sum(fx.cols, ids_vals[s], j)) {
++                    fprintf(stderr, "direct-io mismatch: expert=%d row=%lld\n", ids_vals[s], (long long) j);
++                    GGML_ABORT("direct I/O output mismatch");
++                }
++            }
++        }
++        r.outs.push_back(std::move(step.out));
++    }
++    ggml_backend_sched_get_expert_cache_stats(sched, &r.stats);
++    ggml_backend_sched_free(sched);
++    return r;
++}
++
++void test_direct_io_paths_match_host_path() {
++    fixture fx(/*cols=*/1024, /*rows=*/8, /*n_expert=*/8); // 32 KiB per expert
++
++    const char * tmpdir = getenv("TMPDIR");
++    std::string path = std::string(tmpdir && tmpdir[0] ? tmpdir : "/tmp") + "/test-expert-cache-XXXXXX";
++    std::vector<char> path_buf(path.begin(), path.end());
++    path_buf.push_back('\0');
++    const int wfd = mkstemp(path_buf.data());
++    GGML_ASSERT(wfd >= 0);
++    path = path_buf.data();
++
++    const size_t header = 1000;
++    std::vector<uint8_t> file_bytes(header + ggml_nbytes(fx.w), 0xAB);
++    ggml_backend_tensor_get(fx.w, file_bytes.data() + header, 0, ggml_nbytes(fx.w));
++    GGML_ASSERT(write(wfd, file_bytes.data(), file_bytes.size()) == (ssize_t) file_bytes.size());
++    close(wfd);
++
++    const int probe = open(path.c_str(), O_RDONLY | O_DIRECT);
++    if (probe < 0) {
++        printf("(SKIPPED: O_DIRECT not supported in %s) ", path.c_str());
++        unlink(path.c_str());
++        return;
++    }
++    close(probe);
++    ggml_backend_expert_source_register(fx.w, path.c_str(), header);
++
++    // 3 slots, 8 experts: misses, hits and LRU evictions, several misses per step
++    const std::vector<std::vector<int32_t>> steps = {
++        {0, 1, 2}, {0, 3}, {4, 5, 6}, {7, 0}, {1, 2, 3}, {3, 2}, {6, 5, 4}, {0, 7},
++    };
++
++    const direct_case_result ref = run_direct_case(fx, /*direct=*/false, nullptr, nullptr, steps);
++    GGML_ASSERT(ref.stats.bytes_ssd == 0);
++
++    struct cfg { const char * pipeline; const char * chunk; };
++    const cfg cases[] = { {nullptr, nullptr}, {"1", nullptr}, {nullptr, "4"}, {"1", "4"}, {"1", "12"} };
++    for (const cfg & c : cases) {
++        const direct_case_result got = run_direct_case(fx, /*direct=*/true, c.pipeline, c.chunk, steps);
++        GGML_ASSERT(got.outs == ref.outs);
++        GGML_ASSERT(got.stats.accesses  == ref.stats.accesses);
++        GGML_ASSERT(got.stats.hits      == ref.stats.hits);
++        GGML_ASSERT(got.stats.misses    == ref.stats.misses);
++        GGML_ASSERT(got.stats.evictions == ref.stats.evictions);
++        GGML_ASSERT(got.stats.bytes_ssd >= got.stats.misses * (uint64_t) (fx.cols * fx.rows * sizeof(float)));
++    }
++
++    unlink(path.c_str());
++}
++#endif
++
+ } // namespace
+ 
+ int main() {
+@@ -589,5 +688,8 @@ int main() {
+     run("test_gate_plan_window_matches_python_reference", test_gate_plan_window_matches_python_reference);
+     run("test_gate_budget_is_shared_not_per_candidate", test_gate_budget_is_shared_not_per_candidate);
+     run("test_gate_observe_without_pending_is_noop", test_gate_observe_without_pending_is_noop);
++#if defined(__linux__)
++    run("test_direct_io_paths_match_host_path", test_direct_io_paths_match_host_path);
++#endif
+     return 0;
+ }

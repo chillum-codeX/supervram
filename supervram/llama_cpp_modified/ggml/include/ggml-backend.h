@@ -368,6 +368,13 @@ extern "C" {
         GGML_SCHED_EXPERT_CACHE_LFU = 1,
     };
 
+    // ASS: confidence-gated speculative prefetch (classic/direct-io tier only). OFF is a true
+    // no-op -- identical behavior to a build that never reads this field at all.
+    enum ggml_backend_sched_expert_scheduler {
+        GGML_SCHED_EXPERT_SCHEDULER_OFF = 0,
+        GGML_SCHED_EXPERT_SCHEDULER_ASS = 1,
+    };
+
     struct ggml_backend_sched_expert_cache_params {
         size_t capacity_bytes;                              // device bytes for expert slots, shared by all cached tensors
         enum ggml_backend_sched_expert_cache_policy policy; // eviction policy
@@ -377,6 +384,7 @@ extern "C" {
         size_t staging_bytes;                               // pinned staging buffer size (0 -> SVRAM_STAGING_MIB or 128 MiB)
         const char * trace_path;                            // record the experts each layer selects per token (NULL -> SVRAM_TRACE)
         int    zero_copy;                                   // 1 = experts stay in pinned host RAM and the GPU kernels read them in place through a per-expert pointer table (also SVRAM_ZEROCOPY=1)
+        enum ggml_backend_sched_expert_scheduler scheduler; // OFF (default) -> no behavior change; also SVRAM_SCHEDULER=ass
     };
 
     struct ggml_backend_sched_expert_cache_stats {
@@ -394,6 +402,14 @@ extern "C" {
         double   host_ms;          // host time spent in the load path (ids download, policy, copy issue)
         uint64_t bytes_ssd;        // bytes read from the file with O_DIRECT (direct-I/O mode), incl. alignment padding
         double   io_ms;            // wall time spent waiting for those reads
+        // ASS (GGML_SCHED_EXPERT_SCHEDULER_ASS only): confidence-gated speculative prefetch, classic/direct-io tier
+        uint64_t spec_issued;      // speculative reads submitted to the background worker
+        uint64_t spec_committed;   // speculative reads that landed in cache before being needed (a future hit this bought)
+        uint64_t spec_wasted;      // speculative reads discarded at commit time (slot/expert claimed by a real miss first)
+        // prefill read-ahead (SVRAM_PREFILL_READAHEAD_MIB, direct I/O): prompt-batch expert streams
+        uint64_t ra_served;        // prompt-batch copies served from a read-ahead buffer (no read on the critical path)
+        uint64_t ra_fallbacks;     // copies that found their weight queued for read-ahead but had to read it directly
+        uint64_t ra_bytes_read;    // bytes read by the read-ahead thread (incl. alignment padding and cancelled reads)
     };
 
     // Tell the expert cache where a host expert weight lives on disk. With SVRAM_DIRECT_IO=1 (Linux) cache misses are

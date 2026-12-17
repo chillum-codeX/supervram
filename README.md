@@ -101,7 +101,7 @@ python3 supervram/chat/server.py --port 8788
 
 ## Architecture
 
-Ten patches on top of a pinned llama.cpp revision (`ce8caa6e`), each independently buildable and
+Twelve patches on top of a pinned llama.cpp revision (`ce8caa6e`), each independently buildable and
 bit-exact-verified before the next was built on top of it:
 
 | Patch | What it adds |
@@ -114,6 +114,12 @@ bit-exact-verified before the next was built on top of it:
 | `0006` | Pinned host buffer support for `--override-tensor` |
 | `0007`&ndash;`0009` | Zero-copy expert tier: experts stay in pinned host RAM, GPU reads them in place, with background promotion, warm-start, and cache-aware routing bias |
 | `0010` | Confidence-gated speculative prefetch (classic tier) — see Result 2 above |
+| `0011` | Pipelined + chunked direct-I/O miss reads (`SVRAM_IO_PIPELINE`, `SVRAM_IO_CHUNK_KIB`; off by default) |
+| `0012` | Prefill read-ahead: next prompt-batch weight read while the GPU computes (`SVRAM_PREFILL_READAHEAD_MIB`; off by default) |
+
+`0011`&ndash;`0012` are CPU-verified (unit tests on real `O_DIRECT` reads, ThreadSanitizer clean) but **not yet measured on
+the GPU** &mdash; see [`docs/IO_PIPELINE_AND_READAHEAD.md`](supervram/docs/IO_PIPELINE_AND_READAHEAD.md) and
+`scripts/bench_io_pipeline.sh`.
 
 Every patch is a real `git diff`, reproducible from a clean checkout via `scripts/setup_llama_cpp.sh`.
 
@@ -144,8 +150,8 @@ every command behind every number in this README is listed there, exact flags in
 
 ```
 supervram/
-├── third_party/llama.cpp/     pinned upstream + patches 0001-0010 applied
-├── patches/                   the 10 patches, each a plain git diff
+├── third_party/llama.cpp/     pinned upstream + patches 0001-0012 applied
+├── patches/                   the 12 patches, each a plain git diff
 ├── src/svram_verify.cpp       correctness + benchmark harness (the bit-exactness oracle)
 ├── scripts/                   quantization, tracing, ablation, and analysis tooling
 ├── chat/                      the local chat UI + orchestrator server

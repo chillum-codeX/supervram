@@ -1,0 +1,680 @@
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 99f6da9..bf25867 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -406,6 +406,10 @@ extern "C" {
+         uint64_t spec_issued;      // speculative reads submitted to the background worker
+         uint64_t spec_committed;   // speculative reads that landed in cache before being needed (a future hit this bought)
+         uint64_t spec_wasted;      // speculative reads discarded at commit time (slot/expert claimed by a real miss first)
++        // prefill read-ahead (SVRAM_PREFILL_READAHEAD_MIB, direct I/O): prompt-batch expert streams
++        uint64_t ra_served;        // prompt-batch copies served from a read-ahead buffer (no read on the critical path)
++        uint64_t ra_fallbacks;     // copies that found their weight queued for read-ahead but had to read it directly
++        uint64_t ra_bytes_read;    // bytes read by the read-ahead thread (incl. alignment padding and cancelled reads)
+     };
+ 
+     // Tell the expert cache where a host expert weight lives on disk. With SVRAM_DIRECT_IO=1 (Linux) cache misses are
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 833067e..2a257e1 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -31,6 +31,7 @@
+ #include <mutex>
+ #if defined(__linux__)
+ #include <atomic>
++#include <deque>
+ #include <condition_variable>
+ #include <thread>
+ #include <fcntl.h>
+@@ -1025,6 +1026,45 @@ struct ggml_backend_sched_expert_cache {
+     size_t   staging_bytes  = 128u << 20;
+     bool     io_pipeline    = false;            // SVRAM_IO_PIPELINE=1: issue each missed expert's H2D copy as soon as its read lands
+     size_t   io_chunk_bytes = 0;                // SVRAM_IO_CHUNK_KIB: split each expert read into chunks of this size (0 = one read per expert)
++
++    // prefill read-ahead (SVRAM_PREFILL_READAHEAD_MIB > 0, direct I/O only). Prompt batches stream every layer's experts
++    // from the SSD, and each stream used to start only after the GPU had produced that layer's router ids, so the SSD
++    // idled while the GPU computed and the GPU idled while the SSD read. A background thread now reads the expert
++    // weights the next prompt-batch splits will stream into a small ring of pinned buffers while the GPU computes. The
++    // order of the weights is learned from the previous prompt batch (it repeats every ubatch). Weights are immutable,
++    // so a buffer filled early holds exactly the bytes a direct read would return: the output does not change.
++    struct ggml_ra_buf {
++        const struct ggml_tensor * weight = nullptr;    // host weight held by this buffer (nullptr: never used)
++        int       state       = 0;                      // 0 free, 1 queued or reading, 2 ready, 3 failed or cancelled
++        uint8_t * base        = nullptr;                // 4 KiB aligned
++        size_t    cap         = 0;
++        size_t    head        = 0;                      // byte 0 of the weight is at base + head
++        int       fd          = -1;
++        uint64_t  src_offset  = 0;
++        size_t    nbytes      = 0;
++        size_t    expert_size = 0;
++        std::vector<std::pair<size_t, size_t>> ranges;  // [begin, end) byte ranges of the weight to read
++        std::vector<uint8_t> filled;                    // per expert: covered by `ranges`
++        ggml_backend_buffer_t buf  = nullptr;
++        void *    heap        = nullptr;
++        ggml_backend_event_t  ev   = nullptr;           // recorded after the last H2D copy out of this buffer
++        bool      ev_pending  = false;
++        bool      needs_sync  = false;                  // copied out of without an event: synchronize before refilling
++        uint64_t  last_used   = 0;
++    };
++    size_t   ra_budget      = 0;                        // SVRAM_PREFILL_READAHEAD_MIB
++    int64_t  ra_min_tokens  = 128;                      // SVRAM_PREFILL_READAHEAD_MIN_TOKENS: smaller batches use few experts
++    bool     ra_init_done   = false;
++    std::vector<ggml_ra_buf> ra_bufs;
++    std::thread              ra_thread;
++    std::mutex               ra_mtx;
++    std::condition_variable  ra_cv;
++    std::deque<int>          ra_todo;
++    bool                     ra_stop = false;
++    std::atomic<bool>        ra_cancel{false};
++    std::unordered_map<const struct ggml_tensor *, const struct ggml_tensor *> ra_next; // learned stream order
++    const struct ggml_tensor * ra_last = nullptr;
++    uint64_t ra_clock = 0;
+     bool     staging_busy   = false;            // async copies from the staging buffer may still be in flight
+     uint8_t * staging       = nullptr;          // 4 KiB aligned view into staging_buf (or into staging_heap)
+     ggml_backend_buffer_t staging_buf = nullptr;
+@@ -1032,6 +1072,7 @@ struct ggml_backend_sched_expert_cache {
+     std::unordered_map<std::string, int> fds;   // path -> O_DIRECT fd
+ #if defined(__linux__)
+     ggml_expert_io_pool * pool = nullptr;
++    ggml_expert_io_pool * ra_pool = nullptr;    // read-ahead thread's own readers (pool::run is not reentrant)
+ #endif
+ 
+     // ASS: confidence-gated speculative prefetch (classic/direct-io tier). The background
+@@ -1068,6 +1109,27 @@ struct ggml_backend_sched_expert_cache {
+     double   spec_drive_bytes_per_sec = 2.4e9; // SVRAM_SPEC_DRIVE_GBPS overrides; used only for the gate's t_read budget math
+ 
+     ~ggml_backend_sched_expert_cache() {
++        if (ra_thread.joinable()) {
++            {
++                std::lock_guard<std::mutex> lock(ra_mtx);
++                ra_stop = true;
++            }
++            ra_cancel = true;
++            ra_cv.notify_all();
++            ra_thread.join();
++        }
++#if defined(__linux__)
++        delete ra_pool;
++#endif
++        for (ggml_ra_buf & b : ra_bufs) {
++            if (b.ev) {
++                ggml_backend_event_free(b.ev);
++            }
++            if (b.buf) {
++                ggml_backend_buffer_free(b.buf);
++            }
++            free(b.heap);
++        }
+         if (worker.joinable()) {
+             {
+                 std::lock_guard<std::mutex> lock(wmtx);
+@@ -1782,13 +1844,312 @@ static bool ggml_backend_sched_expert_cache_source(struct ggml_backend_sched_exp
+ #endif
+ }
+ 
++// residency map used by prompt-batch copies: the weight whose slot_of_expert says which experts of `input` are in VRAM
++// and are therefore copied device to device instead of being read (see copy_resident). nullptr: nothing is reused.
++static ggml_backend_sched_expert_tensor * ggml_backend_sched_expert_cache_resident_map(
++        struct ggml_backend_sched_expert_cache * cache, const struct ggml_tensor * input, size_t expert_size) {
++    if (cache == nullptr || cache->xfer_src == nullptr) {
++        return nullptr;
++    }
++    auto it = cache->tensors.find(const_cast<struct ggml_tensor *>(input));
++    if (it == cache->tensors.end() || it->second.buffer == nullptr || it->second.slots_persist == nullptr || it->second.expert_size != expert_size) {
++        return nullptr;
++    }
++    ggml_backend_sched_expert_tensor & et = it->second;
++    ggml_backend_sched_expert_tensor * m = &et; // classic cache: every weight tracks its own slots
++    if (cache->zero_copy) {
++        if (cache->ctl_buffer == nullptr || et.layer < 0) {
++            return nullptr;
++        }
++        auto & L = cache->layers[et.layer];
++        m = L[2] ? L[2] : (L[1] ? L[1] : L[0]); // zero-copy tier: the down weight of the layer carries the residency
++    }
++    if (m == nullptr || m->slot_of_expert.empty()) {
++        return nullptr;
++    }
++    return m;
++}
++
++#if defined(__linux__)
++// read-ahead thread: fills queued buffers. Only touches a buffer while its state is 1 (the main thread does not).
++static void ggml_backend_sched_expert_cache_ra_loop(struct ggml_backend_sched_expert_cache * cache) {
++    const size_t align    = 4096;
++    const size_t job_size = 4u << 20;
++    for (;;) {
++        int bi;
++        {
++            std::unique_lock<std::mutex> lock(cache->ra_mtx);
++            cache->ra_cv.wait(lock, [cache] { return cache->ra_stop || !cache->ra_todo.empty(); });
++            if (cache->ra_stop) {
++                return;
++            }
++            bi = cache->ra_todo.front();
++            cache->ra_todo.pop_front();
++        }
++        ggml_backend_sched_expert_cache::ggml_ra_buf & b = cache->ra_bufs[bi];
++        if (b.ev_pending) { // H2D copies out of this buffer from its previous use must be finished before refilling it
++            ggml_backend_event_synchronize(b.ev);
++            b.ev_pending = false;
++        }
++        const uint64_t a0 = b.src_offset & ~(uint64_t) (align - 1);
++        std::vector<ggml_expert_io_job> jobs;
++        uint64_t bytes = 0;
++        for (const auto & r : b.ranges) {
++            const uint64_t off = b.src_offset + r.first;
++            const uint64_t a   = off & ~(uint64_t) (align - 1);
++            const uint64_t end = (b.src_offset + r.second + align - 1) & ~(uint64_t) (align - 1);
++            const uint64_t need_end = b.src_offset + r.second;
++            for (uint64_t p = a; p < end; p += job_size) {
++                const size_t len  = (size_t) std::min<uint64_t>(job_size, end - p);
++                const size_t need = need_end > p ? (size_t) std::min<uint64_t>(len, need_end - p) : 0;
++                jobs.push_back({ b.fd, b.base + (size_t) (p - a0), p, len, need });
++            }
++        }
++        bool ok = true;
++        const size_t group = 2 * (size_t) cache->io_threads; // check for cancellation between groups of reads
++        for (size_t j0 = 0; ok && j0 < jobs.size(); j0 += group) {
++            if (cache->ra_cancel) {
++                ok = false;
++                break;
++            }
++            std::vector<ggml_expert_io_job> g(jobs.begin() + (std::ptrdiff_t) j0,
++                jobs.begin() + (std::ptrdiff_t) std::min(jobs.size(), j0 + group));
++            for (const auto & j : g) {
++                bytes += j.len;
++            }
++            ok = cache->ra_pool->run(std::move(g));
++        }
++        {
++            std::lock_guard<std::mutex> lock(cache->ra_mtx);
++            b.state = ok ? 2 : 3;
++            cache->stats.ra_bytes_read += bytes;
++        }
++        cache->ra_cv.notify_all();
++    }
++}
++#endif
++
++// read-ahead: allocate the buffer ring and start the thread (once). Returns false when read-ahead is off or impossible.
++static bool ggml_backend_sched_expert_cache_ra_ensure(struct ggml_backend_sched_expert_cache * cache, ggml_backend_t split_backend,
++        const struct ggml_tensor * weight) {
++#if defined(__linux__)
++    if (cache->ra_init_done) {
++        return !cache->ra_bufs.empty();
++    }
++    cache->ra_init_done = true;
++    const size_t align = 4096;
++    // one buffer holds the largest expert weight (+ alignment head and tail)
++    auto cap_of = [&](const struct ggml_tensor * t) { return ((ggml_nbytes(t) + 2 * align - 1) & ~(align - 1)) + align; };
++    size_t cap = cap_of(weight);
++    for (auto & it : cache->tensors) {
++        cap = std::max(cap, cap_of(it.second.weight));
++    }
++    const size_t n_buf = std::min<size_t>(4, cache->ra_budget / cap);
++    if (n_buf < 2) {
++        GGML_LOG_WARN("%s: expert cache: prefill read-ahead needs at least 2 x %zu MiB, have %zu MiB: disabled\n", __func__,
++            cap >> 20, cache->ra_budget >> 20);
++        return false;
++    }
++    ggml_backend_dev_t dev = ggml_backend_get_device(split_backend);
++    ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
++    cache->ra_bufs.resize(n_buf);
++    for (auto & b : cache->ra_bufs) {
++        uint8_t * raw = nullptr;
++        if (buft != nullptr && (b.buf = ggml_backend_buft_alloc_buffer(buft, cap + align)) != nullptr) {
++            raw = (uint8_t *) ggml_backend_buffer_get_base(b.buf);
++        } else if (posix_memalign(&b.heap, align, cap + align) == 0) {
++            raw = (uint8_t *) b.heap;
++        }
++        if (raw == nullptr) {
++            GGML_LOG_WARN("%s: expert cache: cannot allocate prefill read-ahead buffers: disabled\n", __func__);
++            for (auto & c : cache->ra_bufs) {
++                if (c.buf) { ggml_backend_buffer_free(c.buf); }
++                free(c.heap);
++            }
++            cache->ra_bufs.clear();
++            return false;
++        }
++        b.base = (uint8_t *) (((uintptr_t) raw + align - 1) & ~(uintptr_t) (align - 1));
++        b.cap  = cap;
++        b.ev   = dev ? ggml_backend_event_new(dev) : nullptr;
++    }
++    cache->ra_pool   = new ggml_expert_io_pool(cache->io_threads);
++    cache->ra_thread = std::thread(ggml_backend_sched_expert_cache_ra_loop, cache);
++    GGML_LOG_INFO("%s: expert cache: prefill read-ahead, %zu x %zu MiB %s buffers\n", __func__, n_buf, cap >> 20,
++        cache->ra_bufs[0].buf ? "pinned" : "pageable");
++    return true;
++#else
++    GGML_UNUSED(cache); GGML_UNUSED(split_backend); GGML_UNUSED(weight);
++    return false;
++#endif
++}
++
++static bool ggml_backend_sched_expert_cache_source(struct ggml_backend_sched_expert_cache * cache, const struct ggml_tensor * t, int * fd, uint64_t * offset);
++
++// read-ahead: queue `weight` for reading unless a buffer already holds it. Main thread only.
++static void ggml_backend_sched_expert_cache_ra_request(struct ggml_backend_sched_expert_cache * cache, ggml_backend_t split_backend,
++        const struct ggml_tensor * weight) {
++    int fd = -1;
++    uint64_t src_offset = 0;
++    if (!ggml_backend_sched_expert_cache_source(cache, weight, &fd, &src_offset)) {
++        return;
++    }
++    const size_t align       = 4096;
++    const size_t nbytes      = ggml_nbytes(weight);
++    const int64_t n_expert   = weight->ne[2];
++    const size_t expert_size = weight->nb[2];
++    const size_t head        = (size_t) (src_offset & (align - 1));
++
++    std::unique_lock<std::mutex> lock(cache->ra_mtx);
++    int victim = -1;
++    for (int i = 0; i < (int) cache->ra_bufs.size(); i++) {
++        auto & b = cache->ra_bufs[i];
++        if (b.weight == weight && (b.state == 1 || b.state == 2)) {
++            b.last_used = cache->ra_clock; // already there or on its way
++            return;
++        }
++    }
++    for (int i = 0; i < (int) cache->ra_bufs.size(); i++) {
++        auto & b = cache->ra_bufs[i];
++        if (b.state == 1 || (b.weight != nullptr && b.weight == cache->ra_last)) {
++            continue; // being filled, or holds the weight that is being streamed right now
++        }
++        if (victim < 0 || b.last_used < cache->ra_bufs[victim].last_used) {
++            victim = i;
++        }
++    }
++    if (victim < 0 || head + nbytes + align > cache->ra_bufs[victim].cap || n_expert <= 0 || expert_size == 0) {
++        return;
++    }
++    // read only the experts a prompt batch would read: the ones copy_resident does not take from VRAM
++    ggml_backend_sched_expert_tensor * m = ggml_backend_sched_expert_cache_resident_map(cache, weight, expert_size);
++    auto & b = cache->ra_bufs[victim];
++    b.ranges.clear();
++    b.filled.assign((size_t) n_expert, 0);
++    for (int64_t e = 0; e < n_expert; e++) {
++        if (m != nullptr && m->slot_of_expert[e] >= 0) {
++            continue;
++        }
++        b.filled[e] = 1;
++        const size_t r0 = (size_t) e * expert_size, r1 = r0 + expert_size;
++        if (!b.ranges.empty() && b.ranges.back().second == r0) {
++            b.ranges.back().second = r1;
++        } else {
++            b.ranges.emplace_back(r0, r1);
++        }
++    }
++    if (b.ranges.empty()) {
++        return; // fully resident: nothing would be read
++    }
++    if (b.needs_sync) { // copied out of without an event: the copies must be done before the buffer is overwritten
++        ggml_backend_synchronize(split_backend);
++        b.needs_sync = false;
++    }
++    b.weight      = weight;
++    b.state       = 1;
++    b.fd          = fd;
++    b.src_offset  = src_offset;
++    b.head        = head;
++    b.nbytes      = nbytes;
++    b.expert_size = expert_size;
++    b.last_used   = cache->ra_clock;
++    cache->ra_todo.push_back(victim);
++    lock.unlock();
++    cache->ra_cv.notify_all();
++}
++
++// read-ahead, called once per prompt-batch weight copy, before the copy: learn the stream order and queue the weights the
++// next splits will stream. n_tokens: tokens in the batch (small batches use few experts and are not worth reading whole).
++static void ggml_backend_sched_expert_cache_ra_begin(struct ggml_backend_sched_expert_cache * cache, ggml_backend_t split_backend,
++        const struct ggml_tensor * weight, int64_t n_tokens) {
++    if (cache == nullptr || !cache->direct_io || cache->ra_budget == 0 || n_tokens < cache->ra_min_tokens) {
++        return;
++    }
++    if (!ggml_backend_sched_expert_cache_ra_ensure(cache, split_backend, weight)) {
++        return;
++    }
++    if (cache->ra_last != nullptr && cache->ra_last != weight) {
++        cache->ra_next[cache->ra_last] = weight;
++    }
++    cache->ra_last = weight;
++    cache->ra_clock++;
++    cache->ra_cancel = false;
++    {
++        std::lock_guard<std::mutex> lock(cache->ra_mtx);
++        for (auto & b : cache->ra_bufs) {
++            if (b.weight == weight) {
++                b.last_used = cache->ra_clock;
++            }
++        }
++    }
++    const struct ggml_tensor * t = weight;
++    for (size_t d = 1; d < cache->ra_bufs.size(); d++) {
++        auto it = cache->ra_next.find(t);
++        if (it == cache->ra_next.end() || it->second == weight) {
++            break;
++        }
++        t = it->second;
++        ggml_backend_sched_expert_cache_ra_request(cache, split_backend, t);
++    }
++}
++
++// read-ahead: copy [rel, rel + n) of `weight` to dst_tensor from a read-ahead buffer. Returns false (caller reads directly)
++// unless a buffer holds those bytes; waits if the buffer is still being filled.
++static bool ggml_backend_sched_expert_cache_ra_serve(struct ggml_backend_sched_expert_cache * cache, ggml_backend_t split_backend,
++        const struct ggml_tensor * weight, struct ggml_tensor * dst_tensor, size_t dst_offset, uint64_t file_offset, size_t n) {
++    if (weight == nullptr || cache->ra_bufs.empty()) {
++        return false;
++    }
++    std::unique_lock<std::mutex> lock(cache->ra_mtx);
++    ggml_backend_sched_expert_cache::ggml_ra_buf * b = nullptr;
++    for (auto & c : cache->ra_bufs) {
++        if (c.weight == weight && (c.state == 1 || c.state == 2)) {
++            b = &c;
++            break;
++        }
++    }
++    if (b == nullptr) {
++        return false;
++    }
++    cache->ra_cv.wait(lock, [b] { return b->state != 1; });
++    if (b->state != 2 || file_offset < b->src_offset || n == 0) {
++        cache->stats.ra_fallbacks++;
++        return false;
++    }
++    const size_t rel = (size_t) (file_offset - b->src_offset);
++    if (rel + n > b->nbytes) {
++        cache->stats.ra_fallbacks++;
++        return false;
++    }
++    for (size_t e = rel / b->expert_size; e <= (rel + n - 1) / b->expert_size; e++) {
++        if (!b->filled[e]) {
++            cache->stats.ra_fallbacks++;
++            return false;
++        }
++    }
++    lock.unlock(); // state 2 buffers are only changed by this (the main) thread
++    ggml_backend_tensor_set_async(split_backend, dst_tensor, b->base + b->head + rel, dst_offset, n);
++    if (b->ev != nullptr) {
++        ggml_backend_event_record(b->ev, split_backend);
++        b->ev_pending = true;
++    } else {
++        b->needs_sync = true;
++    }
++    b->last_used = ++cache->ra_clock;
++    cache->stats.ra_served++;
++    return true;
++}
++
+ // direct I/O: copy nbytes of a weight from the file to dst_tensor at dst_offset (prompt batches copy whole experts).
+ // Large parallel O_DIRECT reads fill one half of the pinned staging buffer while the other half is copied to the device.
+ static bool ggml_backend_sched_expert_cache_stream_range(
+         struct ggml_backend_sched_expert_cache * cache, ggml_backend_t split_backend, struct ggml_tensor * dst_tensor,
+-        size_t dst_offset, int fd, uint64_t file_offset, size_t nbytes) {
++        size_t dst_offset, int fd, uint64_t file_offset, size_t nbytes, const struct ggml_tensor * weight = nullptr) {
+ #if defined(__linux__)
+     const size_t align = 4096;
++    if (ggml_backend_sched_expert_cache_ra_serve(cache, split_backend, weight, dst_tensor, dst_offset, file_offset, nbytes)) {
++        return true;
++    }
+     if (!ggml_backend_sched_expert_cache_init_staging(cache, split_backend, 2 * (1u << 20))) {
+         return false;
+     }
+@@ -1836,7 +2197,7 @@ static bool ggml_backend_sched_expert_cache_stream_range(
+     return true;
+ #else
+     GGML_UNUSED(cache); GGML_UNUSED(split_backend); GGML_UNUSED(dst_tensor); GGML_UNUSED(dst_offset);
+-    GGML_UNUSED(fd); GGML_UNUSED(file_offset); GGML_UNUSED(nbytes);
++    GGML_UNUSED(fd); GGML_UNUSED(file_offset); GGML_UNUSED(nbytes); GGML_UNUSED(weight);
+     return false;
+ #endif
+ }
+@@ -2444,6 +2805,8 @@ static enum ggml_status ggml_backend_sched_expert_cache_plan(
+ static enum ggml_status ggml_backend_sched_expert_cache_load_group(
+         ggml_backend_sched_t sched, const std::vector<ggml_backend_sched_expert_tensor *> & group, ggml_backend_t split_backend,
+         struct ggml_tensor ** prev_ids_tensor) {
++    // a small (decode) batch: the prompt is over, stop any read-ahead so it does not compete with the miss reads
++    sched->expert_cache->ra_cancel = true;
+     std::vector<ggml_expert_miss> direct_misses;
+     for (ggml_backend_sched_expert_tensor * et : group) {
+         enum ggml_status st = ggml_backend_sched_expert_cache_plan(sched, *et, split_backend, prev_ids_tensor, direct_misses);
+@@ -3275,25 +3638,11 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+ static bool ggml_backend_sched_expert_cache_copy_resident(ggml_backend_sched_t sched, const struct ggml_tensor * input,
+         struct ggml_tensor * input_cpy, ggml_backend_t backend, int32_t first_id, int32_t last_id, size_t expert_size, size_t padding_end) {
+     struct ggml_backend_sched_expert_cache * cache = sched->expert_cache;
+-    if (cache == nullptr || cache->xfer_src == nullptr) {
+-        return false;
+-    }
+-    auto it = cache->tensors.find(const_cast<struct ggml_tensor *>(input));
+-    if (it == cache->tensors.end() || it->second.buffer == nullptr || it->second.slots_persist == nullptr || it->second.expert_size != expert_size) {
+-        return false;
+-    }
+-    ggml_backend_sched_expert_tensor & et = it->second;
+-    ggml_backend_sched_expert_tensor * m = &et; // classic cache: every weight tracks its own slots
+-    if (cache->zero_copy) {
+-        if (cache->ctl_buffer == nullptr || et.layer < 0) {
+-            return false;
+-        }
+-        auto & L = cache->layers[et.layer];
+-        m = L[2] ? L[2] : (L[1] ? L[1] : L[0]); // zero-copy tier: the down weight of the layer carries the residency
+-    }
+-    if (m == nullptr || m->slot_of_expert.empty()) {
++    ggml_backend_sched_expert_tensor * m = ggml_backend_sched_expert_cache_resident_map(cache, input, expert_size);
++    if (m == nullptr) {
+         return false;
+     }
++    ggml_backend_sched_expert_tensor & et = cache->tensors.find(const_cast<struct ggml_tensor *>(input))->second;
+     bool any = false;
+     for (int32_t e = first_id; e <= last_id; e++) {
+         if (m->slot_of_expert[e] >= 0) {
+@@ -3331,7 +3680,7 @@ static bool ggml_backend_sched_expert_cache_copy_resident(ggml_backend_sched_t s
+             }
+             const size_t run_bytes = (size_t) (e2 - e + 1) * expert_size;
+             if (!(have_source && ggml_backend_sched_expert_cache_stream_range(cache, backend, input_cpy, (size_t) e * expert_size,
+-                    src_fd, src_off + (size_t) e * expert_size, run_bytes))) {
++                    src_fd, src_off + (size_t) e * expert_size, run_bytes, input))) {
+                 ggml_backend_tensor_set_async(backend, input_cpy, (const uint8_t *) input->data + (size_t) e * expert_size,
+                     (size_t) e * expert_size, run_bytes);
+             }
+@@ -3772,6 +4121,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                         prev_ids_tensor = ids_tensor;
+                     }
+ 
++                    // prefill read-ahead: learn the stream order, queue the next weights while this one is copied
++                    ggml_backend_sched_expert_cache_ra_begin(sched->expert_cache, split_backend, input, ids_tensor->ne[1]);
++
+                     // group consecutive experts and copy them together
+                     auto copy_experts = [&](int32_t first_id, int32_t last_id) {
+                         const size_t expert_offset = first_id * expert_size;
+@@ -3786,7 +4138,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                         uint64_t src_off = 0;
+                         if (ggml_backend_sched_expert_cache_source(sched->expert_cache, input, &src_fd, &src_off) &&
+                             ggml_backend_sched_expert_cache_stream_range(sched->expert_cache, split_backend, input_cpy, expert_offset,
+-                                src_fd, src_off + expert_offset, expert_size_copy + padding_end)) {
++                                src_fd, src_off + expert_offset, expert_size_copy + padding_end, input)) {
+                             return;
+                         }
+                         ggml_backend_tensor_set_async(split_backend,
+@@ -4013,6 +4365,12 @@ void ggml_backend_sched_set_expert_cache(ggml_backend_sched_t sched, const struc
+     } else if (const char * env = getenv("SVRAM_STAGING_MIB")) {
+         sched->expert_cache->staging_bytes = (size_t) std::max(1, atoi(env)) << 20;
+     }
++    if (const char * env = getenv("SVRAM_PREFILL_READAHEAD_MIB")) {
++        sched->expert_cache->ra_budget = (size_t) std::max(0L, atol(env)) << 20;
++    }
++    if (const char * env = getenv("SVRAM_PREFILL_READAHEAD_MIN_TOKENS")) {
++        sched->expert_cache->ra_min_tokens = std::max(1L, atol(env));
++    }
+     if (const char * env = getenv("SVRAM_IO_PIPELINE")) {
+         sched->expert_cache->io_pipeline = atoi(env) != 0;
+     }
+@@ -4040,6 +4398,7 @@ void ggml_backend_sched_get_expert_cache_stats(ggml_backend_sched_t sched, struc
+ void ggml_backend_sched_reset_expert_cache_stats(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     if (sched->expert_cache) {
++        std::lock_guard<std::mutex> lock(sched->expert_cache->ra_mtx); // the read-ahead thread updates ra_bytes_read
+         struct ggml_backend_sched_expert_cache_stats & s = sched->expert_cache->stats;
+         const uint64_t n_tensors = s.n_tensors, n_slots = s.n_slots_total, slot_bytes = s.slot_bytes_total;
+         memset(&s, 0, sizeof(s));
+diff --git a/tests/test-expert-cache.cpp b/tests/test-expert-cache.cpp
+index 20172ce..8c7e7c4 100644
+--- a/tests/test-expert-cache.cpp
++++ b/tests/test-expert-cache.cpp
+@@ -676,6 +676,148 @@ void test_direct_io_paths_match_host_path() {
+ 
+     unlink(path.c_str());
+ }
++
++// ---- prefill read-ahead (patch 0012: SVRAM_PREFILL_READAHEAD_MIB) ----
++//
++// Prompt batches (more tokens than the slot cache takes) stream the used experts of each weight
++// straight from the file. With read-ahead the next weight in the learned stream order is read in
++// the background and the copy is served from that buffer. Two weights with different contents
++// (so that serving the wrong buffer cannot go unnoticed) are used by a batch of 16 tokens.
++bool fake_dev_offload_op(ggml_backend_dev_t, const struct ggml_tensor * op) {
++    return op->op == GGML_OP_MUL_MAT_ID;
++}
++
++struct prefill_result {
++    std::vector<std::vector<float>> outs;
++    ggml_backend_sched_expert_cache_stats stats;
++};
++
++prefill_result run_prefill_case(fixture & fx, ggml_tensor * w2, const char * ra_mib, int n_steps) {
++    if (ra_mib) { setenv("SVRAM_PREFILL_READAHEAD_MIB", ra_mib, 1); } else { unsetenv("SVRAM_PREFILL_READAHEAD_MIB"); }
++    setenv("SVRAM_PREFILL_READAHEAD_MIN_TOKENS", "8", 1);
++    ggml_backend_sched_t sched = fx.new_sched(/*n_slots_min=*/3, /*direct_io=*/true);
++    unsetenv("SVRAM_PREFILL_READAHEAD_MIB");
++    unsetenv("SVRAM_PREFILL_READAHEAD_MIN_TOKENS");
++
++    const int64_t n_used = 2, n_tokens = 16;
++    prefill_result r;
++    for (int step = 0; step < n_steps; ++step) {
++        ggml_init_params params{};
++        params.mem_size = 16 * ggml_tensor_overhead() + ggml_graph_overhead();
++        params.no_alloc = true;
++        ggml_context * ctx = ggml_init(params);
++        struct ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, fx.cols, n_used, n_tokens);
++        ggml_set_input(b);
++        struct ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
++        ggml_set_input(ids);
++        struct ggml_tensor * y1 = ggml_mul_mat_id(ctx, fx.w, b, ids);
++        struct ggml_tensor * y2 = ggml_mul_mat_id(ctx, w2, b, ids);
++        ggml_set_output(y1);
++        ggml_set_output(y2);
++        struct ggml_cgraph * graph = ggml_new_graph(ctx);
++        ggml_build_forward_expand(graph, y1);
++        ggml_build_forward_expand(graph, y2);
++
++        ggml_backend_sched_reset(sched);
++        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
++        std::vector<float> b_data((size_t) (fx.cols * n_used * n_tokens), 1.0f);
++        std::vector<int32_t> ids_data((size_t) (n_used * n_tokens));
++        for (int64_t t = 0; t < n_tokens; ++t) { // every expert used, varying per step
++            ids_data[(size_t) (t * n_used + 0)] = (int32_t) ((t + step) % fx.n_expert);
++            ids_data[(size_t) (t * n_used + 1)] = (int32_t) ((t + step + 3) % fx.n_expert);
++        }
++        ggml_backend_tensor_set(b, b_data.data(), 0, ggml_nbytes(b));
++        ggml_backend_tensor_set(ids, ids_data.data(), 0, ggml_nbytes(ids));
++        GGML_ASSERT(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
++
++        for (int which = 0; which < 2; ++which) {
++            struct ggml_tensor * y = which == 0 ? y1 : y2;
++            std::vector<float> out((size_t) ggml_nelements(y));
++            ggml_backend_tensor_get(y, out.data(), 0, ggml_nbytes(y));
++            for (int64_t t = 0; t < n_tokens; ++t) {
++                for (int64_t s = 0; s < n_used; ++s) {
++                    const int32_t e = ids_data[(size_t) (t * n_used + s)];
++                    for (int64_t j = 0; j < fx.rows; ++j) {
++                        const double expected = expected_row_sum(fx.cols, e, j) + (which == 1 ? 1000.0 * fx.cols : 0.0);
++                        if ((double) out[(size_t) ((t * n_used + s) * fx.rows + j)] != expected) {
++                            fprintf(stderr, "read-ahead mismatch: weight=%d token=%lld expert=%d row=%lld\n",
++                                    which, (long long) t, e, (long long) j);
++                            GGML_ABORT("prefill read-ahead output mismatch");
++                        }
++                    }
++                }
++            }
++            r.outs.push_back(std::move(out));
++        }
++        ggml_free(ctx);
++    }
++    ggml_backend_sched_get_expert_cache_stats(sched, &r.stats);
++    ggml_backend_sched_free(sched);
++    return r;
++}
++
++void test_prefill_readahead_matches_direct() {
++    fixture fx(/*cols=*/1024, /*rows=*/8, /*n_expert=*/8);
++    fx.dev_device.iface.offload_op = fake_dev_offload_op;
++
++    // second weight, w2[i,j,e] = w[i,j,e] + 1000, in its own host buffer
++    ggml_init_params params{};
++    params.mem_size = 2 * ggml_tensor_overhead();
++    params.no_alloc = true;
++    ggml_context * ctx2 = ggml_init(params);
++    ggml_tensor * w2 = ggml_new_tensor_3d(ctx2, GGML_TYPE_F32, fx.cols, fx.rows, fx.n_expert);
++    ggml_set_name(w2, "expert_weight_2");
++    ggml_backend_buffer_t w2_buffer = ggml_backend_buft_alloc_buffer(&fx.host_buft, ggml_nbytes(w2));
++    GGML_ASSERT(ggml_backend_tensor_alloc(w2_buffer, w2, ggml_backend_buffer_get_base(w2_buffer)) == GGML_STATUS_SUCCESS);
++    ggml_backend_buffer_set_usage(w2_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    std::vector<float> host_w((size_t) ggml_nelements(w2));
++    ggml_backend_tensor_get(fx.w, host_w.data(), 0, ggml_nbytes(fx.w));
++    for (float & v : host_w) {
++        v += 1000.0f;
++    }
++    ggml_backend_tensor_set(w2, host_w.data(), 0, ggml_nbytes(w2));
++
++    // one file, both weights, neither 4 KiB aligned
++    const char * tmpdir = getenv("TMPDIR");
++    std::string path = std::string(tmpdir && tmpdir[0] ? tmpdir : "/tmp") + "/test-expert-cache-ra-XXXXXX";
++    std::vector<char> path_buf(path.begin(), path.end());
++    path_buf.push_back('\0');
++    const int wfd = mkstemp(path_buf.data());
++    GGML_ASSERT(wfd >= 0);
++    path = path_buf.data();
++    const size_t off1 = 1000, off2 = off1 + ggml_nbytes(fx.w) + 300;
++    std::vector<uint8_t> file_bytes(off2 + ggml_nbytes(w2), 0xAB);
++    ggml_backend_tensor_get(fx.w, file_bytes.data() + off1, 0, ggml_nbytes(fx.w));
++    ggml_backend_tensor_get(w2, file_bytes.data() + off2, 0, ggml_nbytes(w2));
++    GGML_ASSERT(write(wfd, file_bytes.data(), file_bytes.size()) == (ssize_t) file_bytes.size());
++    close(wfd);
++    const int probe = open(path.c_str(), O_RDONLY | O_DIRECT);
++    if (probe < 0) {
++        printf("(SKIPPED: O_DIRECT not supported) ");
++    } else {
++        close(probe);
++        ggml_backend_expert_source_register(fx.w, path.c_str(), off1);
++        ggml_backend_expert_source_register(w2, path.c_str(), off2);
++
++        const prefill_result ref = run_prefill_case(fx, w2, nullptr, 6);
++        GGML_ASSERT(ref.stats.ra_served == 0 && ref.stats.ra_bytes_read == 0);
++        GGML_ASSERT(ref.stats.bytes_ssd > 0); // the prompt-batch copies really went through the direct-read path
++
++        const prefill_result got = run_prefill_case(fx, w2, "1", 6); // 1 MiB: 3 buffers of ~268 KiB
++        GGML_ASSERT(got.outs == ref.outs);
++        printf("[ra_served=%llu ra_bytes_read=%llu ssd %llu->%llu] ", (unsigned long long) got.stats.ra_served, (unsigned long long) got.stats.ra_bytes_read, (unsigned long long) ref.stats.bytes_ssd, (unsigned long long) got.stats.bytes_ssd);
++        GGML_ASSERT(got.stats.ra_served >= 6);       // steady state: every copy after the first two splits
++        GGML_ASSERT(got.stats.ra_bytes_read > 0);
++        GGML_ASSERT(got.stats.bytes_ssd < ref.stats.bytes_ssd); // reads moved off the critical path
++
++        const prefill_result small = run_prefill_case(fx, w2, "0", 6); // budget too small / off: plain direct reads
++        GGML_ASSERT(small.outs == ref.outs && small.stats.ra_served == 0);
++    }
++
++    unlink(path.c_str());
++    ggml_backend_buffer_free(w2_buffer);
++    ggml_free(ctx2);
++}
+ #endif
+ 
+ } // namespace
+@@ -690,6 +832,7 @@ int main() {
+     run("test_gate_observe_without_pending_is_noop", test_gate_observe_without_pending_is_noop);
+ #if defined(__linux__)
+     run("test_direct_io_paths_match_host_path", test_direct_io_paths_match_host_path);
++    run("test_prefill_readahead_matches_direct", test_prefill_readahead_matches_direct);
+ #endif
+     return 0;
+ }
