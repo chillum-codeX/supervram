@@ -393,6 +393,23 @@ def history_delete(conv_id):
     return False
 
 
+def is_local_request(client_ip, headers):
+    """This server reads and writes files and spends API credit without a login, so it answers only
+    this machine's own browser. The loopback bind keeps other machines out; these checks keep out
+    other websites open in that browser: a loopback Host stops DNS rebinding, a same-origin Origin
+    stops cross-site requests."""
+    if client_ip != "127.0.0.1":
+        return False
+    host = headers.get("Host", "")
+    origin = headers.get("Origin")
+    try:
+        if urllib.parse.urlparse("//" + host).hostname not in ("localhost", "127.0.0.1"):
+            return False
+        return origin is None or urllib.parse.urlparse(origin).netloc == host
+    except ValueError:  # malformed Host or Origin
+        return False
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=str(ROOT), **kw)
@@ -400,12 +417,21 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def parse_request(self):
+        """Runs before every do_* method, so no route can be added without this check."""
+        if not super().parse_request():
+            return False
+        if is_local_request(self.client_address[0], self.headers):
+            return True
+        self.close_connection = True
+        self.send_error(403, "only available from this machine")
+        return False
+
     def _json(self, obj, code=200):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
 
@@ -501,8 +527,6 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             threading.Thread(target=_index, daemon=True).start()
             return self._json({"ok": True, "path": resolved})
         if self.path == "/api/remote/chat/completions":
-            if not remote_provider.is_local_request(self.client_address[0], self.headers):
-                return self._json({"error": {"message": "the remote model is only available from this machine"}}, 403)
             length = int(self.headers.get("Content-Length", 0))
             return self._relay_remote(json.loads(self.rfile.read(length) or b"{}"))
         if self.path == "/api/context/assemble":
@@ -576,7 +600,7 @@ def main():
     ap.add_argument("--port", type=int, default=8788)
     args = ap.parse_args()
     socketserver.TCPServer.allow_reuse_address = True
-    with socketserver.ThreadingTCPServer(("0.0.0.0", args.port), Handler) as httpd:
+    with socketserver.ThreadingTCPServer(("127.0.0.1", args.port), Handler) as httpd:
         print(f"SuperVRAM chat orchestrator on http://localhost:{args.port}  (models dir: {MODELS_DIR})")
         try:
             httpd.serve_forever()

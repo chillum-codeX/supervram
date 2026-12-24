@@ -44,9 +44,17 @@ How it differs from the local-model path:
 - **Saved after every step**, including compaction state. Reopen the chat from History and say "continue" to resume.
 - **Credential files are withheld**: `.env`, private keys and similar names cannot be read or searched while the remote
   model is active. This matches file names only; a secret inside an ordinary source file is still sent.
-- **The relay answers only this machine's own browser**, because it spends your API credit.
 
-Every edit still waits for your approval, so a run pauses at each diff.
+Every edit waits for your approval, so a run pauses at each diff. For unattended runs, turn on **Auto-approve edits**
+under the workspace folder (works with local models too). Commit first: there is no undo in the UI. It is off after every
+page reload or folder change, and files that can make other tools run commands (`.git`, `.github`, `.husky`, `.vscode`,
+`.idea`, `.claude`) or that look like credentials always wait for you.
+
+## Who can reach this server
+
+Only a browser on this machine. It has no login and can read and write your files, so it listens on `127.0.0.1` and
+refuses requests made by other websites. To use it from another device, forward the port over SSH:
+`ssh -L 8788:localhost:8788 -L 8090:localhost:8090 you@this-machine`, then open http://localhost:8788 there.
 
 ## How it's built
 

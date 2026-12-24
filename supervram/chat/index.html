@@ -350,7 +350,12 @@
       <div class="wpath" id="wsPath" style="display:none"></div>
       <button class="browse-btn" id="browseBtn">📁 Browse…</button>
     </div>
-    <div class="hint">Every file the agent reads or writes is locked to this folder — it cannot see or touch anything outside it. Edits are always shown as a diff for you to approve before anything is written.</div>
+    <div class="hint">Every file the agent reads or writes is locked to this folder — it cannot see or touch anything outside it. Edits are shown as a diff for you to approve before anything is written.</div>
+    <div class="toggle-row">
+      <span style="font-size:12.5px">Auto-approve edits</span>
+      <label class="switch"><input type="checkbox" id="autoApprove"><span class="slider"></span></label>
+    </div>
+    <div class="hint" id="autoApproveHint" style="display:none">Edits are written to this folder without asking, and there is no undo here — commit your work first. Git, CI, editor-config and credential files still wait for you. Turns off when you reload or change folder.</div>
   </div>
 
   <div class="section">
@@ -527,13 +532,22 @@ async function browseTo(path) {
   $('browserList').querySelectorAll('.browser-row').forEach(el => el.onclick = () => browseTo(el.dataset.nav));
 }
 
-$('browseBtn').onclick = openBrowser;
+$('browseBtn').onclick = () => { if (!streaming) openBrowser(); }; // never move a running agent to another folder
+
+// Deliberately not remembered: each page load and each folder starts with manual approval.
+function setAutoApprove(on) {
+  $('autoApprove').checked = on;
+  $('autoApproveHint').style.display = on ? 'block' : 'none';
+}
+$('autoApprove').onchange = () => setAutoApprove($('autoApprove').checked);
+setAutoApprove(false); // browsers may restore a checkbox across a reload
 $('browserCancel').onclick = () => $('browserOverlay').classList.remove('show');
 $('browserSelect').onclick = async () => {
   const r = await fetch('/api/workspace/select', {method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({path: browserCwd})});
   const d = await r.json();
   if (d.ok) {
+    if (d.path !== workspaceRoot) setAutoApprove(false);
     workspaceRoot = d.path;
     try { localStorage.setItem('svram_workspace', workspaceRoot); } catch (e) {}
     updateWorkspaceBox();
@@ -1221,18 +1235,21 @@ function renderDiffCard(staged, run) {
     row.appendChild(card);
     $('messages').appendChild(row);
     $('messages').scrollTop = $('messages').scrollHeight;
-    card.querySelector('.diff-approve').onclick = () => {
+    const approve = label => {
       card.querySelector('.diff-actions').remove();
-      const r = document.createElement('div'); r.className = 'diff-resolved approved'; r.textContent = '✓ Approved — written to disk';
+      const r = document.createElement('div'); r.className = 'diff-resolved approved'; r.textContent = label;
       card.appendChild(r);
       resolve(true);
     };
+    card.querySelector('.diff-approve').onclick = () => approve('✓ Approved — written to disk');
     card.querySelector('.diff-reject').onclick = () => {
       card.querySelector('.diff-actions').remove();
       const r = document.createElement('div'); r.className = 'diff-resolved rejected'; r.textContent = '✕ Rejected — not written';
       card.appendChild(r);
       resolve(false);
     };
+    // Read per edit, so switching it off mid-run takes effect at the next one.
+    if ($('autoApprove').checked && !run.stopped && !staged.manual_review) approve('✓ Auto-approved — written to disk');
   });
 }
 

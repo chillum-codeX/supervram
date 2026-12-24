@@ -97,16 +97,3 @@ def open_stream(body):
     req = urllib.request.Request(base_url() + "/chat/completions", method="POST", headers=headers,
                                  data=json.dumps(build_request(body)).encode())
     return _opener.open(req, timeout=READ_TIMEOUT_S)
-
-
-def is_local_request(client_ip, headers):
-    """The relay spends the owner's API credit, and this server listens on every interface, so
-    accept only this machine's own browser: loopback peer, loopback Host (blocks DNS rebinding),
-    and a same-origin Origin (blocks other websites)."""
-    if client_ip not in ("127.0.0.1", "::1"):
-        return False
-    host = headers.get("Host", "")
-    if urllib.parse.urlparse("//" + host).hostname not in ("localhost", "127.0.0.1", "::1"):
-        return False
-    origin = headers.get("Origin")
-    return origin is None or urllib.parse.urlparse(origin).netloc == host

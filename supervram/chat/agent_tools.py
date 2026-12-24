@@ -2,7 +2,8 @@
 chosen workspace folder. No shell/command execution tool exists here by design -- the blast radius
 of an arbitrary-command tool is a different risk category than file read/write, and the user asked
 for it to be left out. Writes are never applied directly: write_file/edit_file only stage a diff; the actual
-write happens through apply_write, called only after the person approves it in the UI.
+write happens through apply_write, called only after the person approves it in the UI, either one
+diff at a time or by turning on auto-approve, which never covers paths in needs_manual_review.
 """
 import difflib
 import fnmatch
@@ -25,6 +26,10 @@ SENSITIVE_NAMES = (
     ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "id_ecdsa*",
     ".netrc", ".npmrc", ".pypirc", "*secret*", "*credential*",
 )
+
+# Files here can make git, an editor or CI run commands later, so an unattended write to them
+# would amount to the command execution this agent is deliberately not given.
+MANUAL_REVIEW_DIRS = {".git", ".github", ".husky", ".vscode", ".idea", ".claude"}
 
 TOOL_SCHEMAS = [
     {
@@ -137,6 +142,12 @@ def safe_path(workspace_root: str, rel_path: str) -> Path:
 
 def is_sensitive(p: Path) -> bool:
     return any(fnmatch.fnmatch(p.name.lower(), pattern) for pattern in SENSITIVE_NAMES)
+
+
+def needs_manual_review(workspace_root: str, target: Path) -> bool:
+    """target must already be resolved by safe_path, so a symlink cannot disguise it."""
+    parts = target.relative_to(Path(workspace_root).resolve()).parts
+    return is_sensitive(target) or any(part.lower() in MANUAL_REVIEW_DIRS for part in parts)
 
 
 def _skip(p: Path) -> bool:
@@ -253,6 +264,7 @@ def tool_write_file_stage(workspace_root: str, path: str, content: str) -> dict:
         "path": path,
         "content": content,
         "is_new": is_new,
+        "manual_review": needs_manual_review(workspace_root, p),
     }
 
 

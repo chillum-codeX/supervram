@@ -86,7 +86,7 @@ A local, dark-themed chat interface sits on top of the cache — pick a model, l
 - **Fast / Tiered (SuperVRAM) mode** — Fast fits as much as possible directly on the GPU; Tiered
   routes through this project's own VRAM+RAM+SSD expert cache.
 - **Chat / Coding agent / R&D Agent** — three modes: a plain chat, a sandboxed file-editing coding
-  agent (diffs require your approval before anything is written), and an uncensored R&D agent for
+  agent (diffs require your approval before anything is written, unless you turn on auto-approve), and an uncensored R&D agent for
   open technical exploration.
 - **Real metrics, not estimates** — time-to-first-token and tokens/sec under every reply, parsed
   directly from `llama-server`'s own per-request timings.

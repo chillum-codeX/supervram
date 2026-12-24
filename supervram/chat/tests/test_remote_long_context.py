@@ -15,7 +15,6 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import agent_tools
-import remote_provider
 import server
 from context_manager import ContextOverflowPrevented, assemble_append_only
 
@@ -122,6 +121,16 @@ class ToolTests(unittest.TestCase):
         agent_tools.tool_apply_write(self.tmp.name, staged["path"], staged["content"])
         self.assertEqual(path.read_bytes(), b"a = 9\r\nb = 2\r\nc = 1\r\n")
 
+    def test_paths_that_can_run_code_need_manual_review(self):
+        (self.root / ".git/hooks").mkdir(parents=True)
+        (self.root / "innocent").symlink_to(self.root / ".git/hooks")
+        stage = lambda path: agent_tools.tool_write_file_stage(self.tmp.name, path, "x")["manual_review"]
+        for path in (".git/hooks/pre-commit", "innocent/pre-commit", "sub/.GIT/config", ".github/workflows/a.yml",
+                     ".vscode/tasks.json", ".env", "a/../.git/config"):
+            self.assertTrue(stage(path), path)
+        for path in ("main.py", "src/git/util.py", ".gitignore"):
+            self.assertFalse(stage(path), path)
+
     def test_credentials_are_withheld_from_remote_only(self):
         (self.root / ".env").write_text("TOKEN=hunter2\n")
         (self.root / "notes.txt").symlink_to(self.root / ".env")
@@ -192,14 +201,25 @@ class RelayTests(unittest.TestCase):
         caught.exception.close()
         self.assertEqual(len(FakeKimi.requests), 1)
 
-    def test_other_origins_are_refused(self):
-        for headers in ({"Origin": "https://evil.example"}, {"Host": "evil.example"}):
-            with self.assertRaises(urllib.error.HTTPError) as caught:
-                self.post({"messages": []}, **headers)
-            self.assertEqual(caught.exception.code, 403)
-            caught.exception.close()
-        self.assertFalse(remote_provider.is_local_request("192.168.1.5", {"Host": "localhost"}))
+    def test_every_route_refuses_other_origins(self):
+        target = Path(self.enterContext(tempfile.TemporaryDirectory())) / "x"
+        write = json.dumps({"workspace_root": str(target.parent), "path": "x", "content": "pwned"}).encode()
+        for headers in ({"Origin": "https://evil.example"}, {"Origin": "null"}, {"Host": "evil.example"}, {"Host": "["}):
+            for path, data in (("/api/tool/apply_write", write), ("/api/remote/chat/completions", b"{}"), ("/api/history", None), ("/", None)):
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{self.app}{path}", data, headers), timeout=10)
+                self.assertEqual(caught.exception.code, 403)
+                caught.exception.close()
+        self.assertFalse(target.exists())
         self.assertEqual(FakeKimi.requests, [])
+
+    def test_own_page_is_accepted(self):
+        for origin in (None, f"http://127.0.0.1:{self.app}"):
+            request = urllib.request.Request(f"http://127.0.0.1:{self.app}/api/models", headers={"Origin": origin} if origin else {})
+            with urllib.request.urlopen(request, timeout=10) as r:
+                self.assertEqual(r.status, 200)
+                self.assertIsNone(r.headers["Access-Control-Allow-Origin"])
+        self.assertFalse(server.is_local_request("192.168.1.5", {"Host": "localhost"}))
 
 
 if __name__ == "__main__":
