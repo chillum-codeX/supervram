@@ -92,6 +92,8 @@ A local, dark-themed chat interface sits on top of the cache — pick a model, l
   directly from `llama-server`'s own per-request timings.
 - **Long-context routing** — automatically offers to switch to a higher-context model when a
   coding session's context is about to overflow.
+- **Kimi K3.1 Pro, 1M context** — an optional remote model for long coding sessions, with a prompt layout built for
+  prefix caching and resume after every step. See [`chat/README.md`](supervram/chat/README.md).
 
 ```bash
 # from the repo root

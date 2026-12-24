@@ -2,8 +2,8 @@
 
 A local chat UI for the models downloaded in this project, with a picker between all of them, an optional
 **Tiered (SuperVRAM)** mode that runs this project's own VRAM+RAM+SSD expert cache instead of a plain load, and a
-reasoning-effort control. No third-party dependencies (Python stdlib backend + a static HTML/JS page); nothing leaves
-this machine.
+reasoning-effort control. No third-party dependencies (Python stdlib backend + a static HTML/JS page). With a local
+model nothing leaves this machine; the optional remote Kimi model below is the one exception.
 
 ## Run it
 
@@ -14,13 +14,47 @@ python3 chat/server.py --port 8788
 or, inside this app, `preview_start` with name `svram-chat` (configured in `../../.claude/launch.json`). Then open
 http://localhost:8788.
 
+## Long coding sessions with Kimi K3.1 Pro (1M context)
+
+K3.1 Pro is far too large for this project's hardware, so it runs as a remote backend:
+
+```bash
+export KIMI_API_KEY=sk-...        # from platform.kimi.ai
+python3 chat/server.py --port 8788
+```
+
+Pick **kimi-k3.1-pro** in the model list, switch to **Coding agent**, choose a workspace, and describe the task. The
+line under the input box shows the step, context used, share of the prompt served from cache, and approximate cost.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `KIMI_API_KEY` / `MOONSHOT_API_KEY` | none | Stays in `server.py`; never sent to the browser |
+| `KIMI_BASE_URL` | `https://api.moonshot.ai/v1` | Any OpenAI-compatible server hosting the model |
+| `KIMI_MODEL` | `kimi-k3.1-pro` | Model name to request |
+| `KIMI_CONTEXT_TOKENS` | `1048576` | Lower it to match a self-hosted server, or to cap cost |
+| `KIMI_CACHE_TTL` | provider default (5 min) | `1h` keeps the cache through slow diff reviews, at twice the write price |
+
+How it differs from the local-model path:
+
+- **Append-only prompt** (`context_manager/append_only.py`). `ContextManager` rebuilds the prompt every turn to fit a
+  small window. Here each request extends the last one exactly, so the provider's prefix cache covers nearly all of it
+  (cached input costs a tenth of uncached). At 85% of the limit the oldest tool results are cut down once to reach 50%,
+  then it is append-only again. User messages are never removed.
+- **Up to 200 steps per message** instead of 8. Rate limits, overload and dropped connections are retried.
+- **Saved after every step**, including compaction state. Reopen the chat from History and say "continue" to resume.
+- **Credential files are withheld**: `.env`, private keys and similar names cannot be read or searched while the remote
+  model is active. This matches file names only; a secret inside an ordinary source file is still sent.
+- **The relay answers only this machine's own browser**, because it spends your API credit.
+
+Every edit still waits for your approval, so a run pauses at each diff.
+
 ## How it's built
 
 Two processes:
 
 - **`chat/server.py`** (port 8788, this repo's code): lists the `.gguf` files under `~/models` (or `$SUPERVRAM_MODELS`),
   and — since only one large model fits in 24 GB of VRAM at a time — manages a single `llama-server` child process,
-  stopping and restarting it whenever a different model or mode is picked. It does **not** proxy chat traffic; it only
+  stopping and restarting it whenever a different model or mode is picked. It does **not** proxy local chat traffic; it only
   answers `GET /api/models`, `GET /api/status`, and `POST /api/select {model_id, mode}`.
 - **`llama-server`** (port 8090, upstream llama.cpp, built as part of this project's normal CUDA build): the real
   OpenAI-compatible inference backend. The frontend talks to it **directly** (its CORS is open by default) for
@@ -71,9 +105,8 @@ at the start) and gives up cleanly instead of fighting over the process or the r
   `mmproj-*.gguf` vision-adapter file that would enable it, but that file has not been downloaded — the chat UI has
   no vision input today. Downloading it and wiring `--mmproj` into `chat/server.py`'s launch command would be a
   follow-up, not a large change.
-- **Context is fixed at 8192 tokens** (`CTX_SIZE` in `chat/server.py`) — a deliberate, conservative default so more
-  models fit without hand-tuning per model; the SuperVRAM caches used throughout the rest of this project (32k
-  context) are not exercised by chat traffic through this UI as configured.
+- **Local context is fixed per model**: 32768 tokens (`CTX_SIZE_DEFAULT` in `chat/server.py`), with larger values for
+  the models listed in `CTX_SIZE_OVERRIDES`.
 
 ## Where everything lives
 
