@@ -374,8 +374,9 @@
     <div class="mode-row">
       <div class="mode-btn active" data-mode="fast">Fast</div>
       <div class="mode-btn" data-mode="tiered">Tiered (SuperVRAM)</div>
+      <div class="mode-btn" data-mode="turbo">Turbo</div>
     </div>
-    <div class="hint" id="modeHint">Fast: as much as fits on the GPU directly. Tiered: this project's VRAM+RAM+SSD expert cache — the thing this whole repo is for.</div>
+    <div class="hint" id="modeHint">Fast: as much as fits on the GPU directly. Tiered: this project's VRAM+RAM+SSD expert cache — the thing this whole repo is for. Turbo: Tiered, but prefers experts already in VRAM; faster, with slightly different output.</div>
   </div>
 
   <div class="section">
@@ -463,7 +464,7 @@ const REMOTE_ID = 'remote:kimi'; // served through this page's own origin, see r
 let remoteReady = false; // the loaded model is the remote one
 // Saved with the conversation so a reopened session sends the identical, still-cached prompt.
 let agentState = newAgentState();
-function newAgentState() { return {compaction: null, charsPerToken: null, cost: 0}; }
+function newAgentState() { return {model: null, compaction: null, charsPerToken: null, cost: 0}; }
 
 try { workspaceRoot = localStorage.getItem('svram_workspace') || null; } catch (e) { /* private mode etc. */ }
 
@@ -923,9 +924,10 @@ async function streamCompletion(apiMessages, extra, ph, remote = false) {
       if (payload === '[DONE]') continue;
       try {
         const j = JSON.parse(payload);
-        // the usage chunk may have no choices at all, so read it before looking for a delta
+        // the last chunk (usage, timings) may have no choices at all, so read it before looking for a delta
         usage = j.usage || j.choices?.[0]?.usage || usage;
         finishReason = j.choices?.[0]?.finish_reason || finishReason;
+        timings = j.timings || timings;
         const delta = j.choices?.[0]?.delta;
         if (!delta) continue;
         if (delta.reasoning_content) {
@@ -937,7 +939,6 @@ async function streamCompletion(apiMessages, extra, ph, remote = false) {
           content += delta.content;
           if (ph) ph.bubble.textContent = content;
         }
-        if (j.timings) timings = j.timings;
         if (delta.tool_calls) {
           for (const tc of delta.tool_calls) {
             const idx = tc.index ?? 0;
@@ -967,12 +968,12 @@ function resetPlaceholder(ph) {
 // connections so a long run survives them. Safe to repeat: nothing enters history until it returns.
 const REMOTE_MAX_ATTEMPTS = 8;
 async function remoteCompletion(hist, systemPrompt, extra, ph, run) {
-  const assembled = await assembleRemoteMessages(hist, systemPrompt);
+  const assembled = await assembleAppendOnly(hist, systemPrompt, true);
   if (run.stopped) throw new DOMException('stopped', 'AbortError');
   for (let attempt = 1; ; attempt++) {
     try {
       const result = await streamCompletion(assembled.messages, extra, ph, true);
-      recordUsage(result.usage, assembled, run);
+      recordUsage(result.usage, assembled, run, true);
       return result;
     } catch (e) {
       // fetch() reports a network failure as TypeError
@@ -989,18 +990,23 @@ async function remoteCompletion(hist, systemPrompt, extra, ph, run) {
   }
 }
 
-async function assembleRemoteMessages(hist, systemPrompt) {
+// Sends the whole history, so each request extends the last one and only the new part has to be
+// processed (or paid for). See context_manager/append_only.py.
+async function assembleAppendOnly(hist, systemPrompt, remote) {
   const state = agentState;
+  if (state.model !== selectedModelId) { // another model has another window and tokenizer
+    Object.assign(state, {model: selectedModelId, compaction: null, charsPerToken: null});
+  }
   const messages = hist.filter(m => m.role !== 'assistant' || m.content || m.tool_calls).map(m => {
     const out = {role: m.role, content: m.content || ''};
     if (m.role === 'tool') out.tool_call_id = m.tool_call_id;
-    if (m.role === 'assistant' && m.reasoning) out.reasoning_content = m.reasoning; // the model requires its own thinking back
+    if (m.role === 'assistant' && m.reasoning) out.reasoning_content = m.reasoning; // Kimi requires its thinking back; local chat templates use what they need
     if (m.tool_calls) out.tool_calls = m.tool_calls;
     return out;
   });
   if (systemPrompt) messages.unshift({role: 'system', content: systemPrompt});
   const resp = await fetch('/api/context/assemble', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({remote: true, messages, compaction: state.compaction, chars_per_token: state.charsPerToken})});
+    body: JSON.stringify({append_only: true, remote, messages, compaction: state.compaction, chars_per_token: state.charsPerToken})});
   const data = await resp.json();
   if (!resp.ok) throw new Error(data.error || `context assembly returned ${resp.status}`);
   state.compaction = data.compaction;
@@ -1008,13 +1014,13 @@ async function assembleRemoteMessages(hist, systemPrompt) {
   return data;
 }
 
-function recordUsage(usage, assembled, run) {
+function recordUsage(usage, assembled, run, remote) {
   if (!usage || !usage.prompt_tokens) return;
   // Real tokens for text of known length: what the next step's size estimate is based on.
   agentState.charsPerToken = assembled.prompt_chars / usage.prompt_tokens;
   const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0;
   const pricing = models.find(m => m.id === REMOTE_ID)?.pricing;
-  if (pricing) agentState.cost += ((usage.prompt_tokens - cached) * pricing.input + cached * pricing.cached
+  if (remote && pricing) agentState.cost += ((usage.prompt_tokens - cached) * pricing.input + cached * pricing.cached
     + (usage.completion_tokens || 0) * pricing.output) / 1e6;
   run.usageText = `context ${formatTokens(usage.prompt_tokens)} / ${formatTokens(currentCtxSize)} · ${Math.round(100 * cached / usage.prompt_tokens)}% cached`;
   updateInputHint(run);
@@ -1179,7 +1185,16 @@ function getContextSessionId() {
   return contextSessionId;
 }
 
-// Assembles the request's message list via the server-side context manager: exact-tokenizer
+async function assembleLocal(hist, systemPrompt) {
+  try {
+    return await assembleAppendOnly(hist, systemPrompt, false);
+  } catch (e) { // does not fit even when compacted: select and summarize instead
+    logAppError('append_only_failed', {message: e.message});
+    return {messages: await assembleAgentMessages(systemPrompt, hist)};
+  }
+}
+
+// Fallback for when the history cannot fit. Assembles the message list via the server-side context manager: exact-tokenizer
 // budget accounting (llama-server's own /tokenize, not a chars/4 guess), structured session
 // memory, code retrieval, and content-addressed archiving of large tool output -- see
 // server.py's get_context_manager. Falls back to the old local estimate-based trim if the
@@ -1334,9 +1349,10 @@ async function runAgentTurn(systemPrompt, errorLogKind, run) {
     try {
       if (remote) result = await remoteCompletion(hist, systemPrompt, extra, ph, run);
       else {
-        const apiMessages = await assembleAgentMessages(systemPrompt, hist);
+        const assembled = await assembleLocal(hist, systemPrompt);
         if (run.stopped) throw new DOMException('stopped', 'AbortError');
-        result = await streamCompletion(apiMessages, extra, ph);
+        result = await streamCompletion(assembled.messages, {...extra, stream_options: {include_usage: true}}, ph);
+        if (assembled.prompt_chars) recordUsage(result.usage, assembled, run, false);
       }
     } catch (e) {
       if (e.name === 'AbortError') { ph.wrap.parentElement.remove(); return; }

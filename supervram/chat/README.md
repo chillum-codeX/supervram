@@ -36,9 +36,8 @@ line under the input box shows the step, context used, share of the prompt serve
 
 How it differs from the local-model path:
 
-- **Append-only prompt** (`context_manager/append_only.py`). `ContextManager` rebuilds the prompt every turn to fit a
-  small window. Here each request extends the last one exactly, so the provider's prefix cache covers nearly all of it
-  (cached input costs a tenth of uncached). At 85% of the limit the oldest tool results are cut down once to reach 50%,
+- **Append-only prompt, billed at the cached price.** Each request extends the last one exactly, so the provider's prefix
+  cache covers nearly all of it (cached input costs a tenth of uncached). At 85% of the limit the oldest tool results are cut down once to reach 50%,
   then it is append-only again. User messages are never removed.
 - **Up to 200 steps per message** instead of 8. Rate limits, overload and dropped connections are retried.
 - **Saved after every step**, including compaction state. Reopen the chat from History and say "continue" to resume.
@@ -73,19 +72,39 @@ Two processes:
 
 ### Model launch and automatic fallback
 
-For MoE models (name contains `A3B`), two launch recipes:
+`chat/launch_config.py` holds an ordered list of `llama-server` settings per mode and uses the first that starts without
+running out of memory (the loading overlay shows which one is being tried):
 
-| Mode | What it runs |
-|---|---|
-| Fast | `-ngl 999` (whole model on GPU) as a first try |
-| **Tiered** | `-ngl 999 --moe-expert-storage cache --moe-expert-cache-size 14336 --moe-expert-direct-io` — this project's classic expert slot cache, the same flags used throughout `results/overnight/` |
+| Mode | First choice | Falls back to |
+|---|---|---|
+| Fast | whole model on the GPU | more and more layers' experts on the CPU, with 4096-token prompt batches |
+| **Tiered** | zero-copy: experts in pinned RAM, hot ones cached in VRAM | smaller cache, then streaming from the SSD |
+| Turbo | Tiered plus `--moe-expert-bias 0.01` | same as Tiered |
 
-For the dense model(s), just `-ngl 999`.
+Tiered starts with SSD streaming if the model does not fit in free RAM. Turbo prefers experts already in VRAM, so its
+output differs slightly; Fast and Tiered are exact. Dense models put as many layers on the GPU as fit.
 
-Since not every model fits at the first attempt on this GPU (e.g. a 29 GB Q8_0 file alone exceeds 24 GB of VRAM), each
-mode has a short fallback ladder (in `chat/server.py`: `MOE_FAST_LADDER`, `MOE_TIERED_LADDER`, `DENSE_LADDER`) that
-tries progressively more CPU/cache offload until one boots without an early crash (the signature of running out of
-VRAM). The UI's loading overlay shows which configuration it's currently trying.
+The order follows the 32k-token benchmarks in `../results/overnight/`, run with `svram-verify`. For Qwen3-30B-A3B Q8_0:
+SSD streaming 123 s prefill and 14.5 tok/s, zero-copy 23 s and 40 tok/s, zero-copy with bias 0.01 23 s and 56 tok/s. The
+zero-copy runs also used a warm-start profile, which `llama-server` has no flag for, so the first few hundred tokens
+after loading are slower here. Fast is the better mode for Qwen3.6-35B-A3B.
+
+### Tuning for your machine
+
+```bash
+python3 chat/tune.py Qwen3-30B-A3B-Q8_0.gguf                  # Tiered; also --mode fast or --mode turbo
+```
+
+Run it with the chat server stopped. It measures each setting on an agent-like task, tries n-gram speculation on the best
+one (this helps when the model rewrites code it has just read), and saves the winner to `chat/tuned.json`, which the UI then
+tries first.
+
+### Why agent steps are fast
+
+An agent resends its whole history at every step. The prompt only ever grows (`context_manager/append_only.py`), so
+`llama-server` reuses what it already processed and only reads the newest tool result. In a simulated 24-step session at 32k
+context this cut prompt processing from 121,262 to 55,846 tokens compared with rebuilding the prompt each step.
+`ContextManager` still takes over when a history cannot be made to fit.
 
 ### Reasoning control
 

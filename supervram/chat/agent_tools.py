@@ -174,7 +174,8 @@ def tool_list_dir(workspace_root: str, path: str = ".") -> dict:
     return {"result": "\n".join(lines) if lines else "(empty directory)"}
 
 
-def tool_read_file(workspace_root: str, path: str, start_line=None, end_line=None, remote: bool = False) -> dict:
+def tool_read_file(workspace_root: str, path: str, start_line=None, end_line=None, remote: bool = False,
+                   max_chars: int = MAX_READ_CHARS) -> dict:
     try:
         p = safe_path(workspace_root, path)
     except SandboxError as e:
@@ -198,10 +199,10 @@ def tool_read_file(workspace_root: str, path: str, start_line=None, end_line=Non
     if lines and first > len(lines):
         return {"error": f"start_line {first} is past the end of '{path}' ({len(lines)} lines)"}
     chunk = "".join(lines[first - 1:last])
-    if len(chunk) > MAX_READ_CHARS:
+    if len(chunk) > max_chars:
         # Cut at a line end so the next read resumes exactly there. A single line longer than the
         # whole limit has no line end to cut at, so it is cut mid-line.
-        kept = chunk[:MAX_READ_CHARS]
+        kept = chunk[:max_chars]
         kept = kept[:kept.rfind("\n") + 1] or kept
         next_line = first + len(kept.splitlines())
         chunk = kept + f"\n... [truncated; file has {len(lines)} lines, {len(text)} characters. Continue with start_line={next_line}]"
@@ -311,13 +312,13 @@ def tool_apply_write(workspace_root: str, path: str, content: str) -> dict:
 
 # remote=True: the result will be sent to a remote provider, so credential files are withheld.
 DISPATCH = {
-    "list_dir": lambda root, args, remote=False: tool_list_dir(root, args.get("path", ".")),
-    "read_file": lambda root, args, remote=False: tool_read_file(
-        root, args.get("path", ""), args.get("start_line"), args.get("end_line"), remote),
-    "search_files": lambda root, args, remote=False: tool_search_files(
+    "list_dir": lambda root, args, remote=False, max_chars=MAX_READ_CHARS: tool_list_dir(root, args.get("path", ".")),
+    "read_file": lambda root, args, remote=False, max_chars=MAX_READ_CHARS: tool_read_file(
+        root, args.get("path", ""), args.get("start_line"), args.get("end_line"), remote, max_chars),
+    "search_files": lambda root, args, remote=False, max_chars=MAX_READ_CHARS: tool_search_files(
         root, args.get("query", ""), args.get("path", "."), remote),
-    "write_file": lambda root, args, remote=False: tool_write_file_stage(
+    "write_file": lambda root, args, remote=False, max_chars=MAX_READ_CHARS: tool_write_file_stage(
         root, args.get("path", ""), args.get("content", "")),
-    "edit_file": lambda root, args, remote=False: tool_edit_file_stage(
+    "edit_file": lambda root, args, remote=False, max_chars=MAX_READ_CHARS: tool_edit_file_stage(
         root, args.get("path", ""), args.get("old_string", ""), args.get("new_string", "")),
 }

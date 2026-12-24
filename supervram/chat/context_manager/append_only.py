@@ -1,9 +1,9 @@
-"""Context assembly for very large, prefix-cached windows (Kimi K3.1 Pro, 1M tokens).
+"""Append-only context assembly, for prefix caching (local models and Kimi K3.1 Pro).
 
-ContextManager re-selects and re-summarizes the prompt every turn, which is right when a local
-model has 32k tokens. With a 1M window and prefix caching it is backwards: any change near the
-front makes the provider re-bill the entire prompt at 10x the cached price. So here the history is
-sent verbatim, and every request extends the previous one byte for byte.
+ContextManager re-selects and re-summarizes the prompt every turn. Any change near the front
+throws away the cached prefix: a local model reprocesses the whole prompt before every agent step,
+and a remote provider bills all of it at 10x the cached price. So here the history is sent
+verbatim, and every request extends the previous one byte for byte.
 
 Only when the prompt nears the limit is it compacted, once, well below the trigger, after which it
 is append-only again. The compaction is two indexes into the append-only history, so the caller can
@@ -108,8 +108,10 @@ def assemble_append_only(messages: list[dict], prompt_limit_tokens: int, compact
             drop_before += 1
         drop_before = _group_boundary(messages, drop_before)
         total = chars(elide_before, drop_before)
-        if total / ratio > prompt_limit_tokens:
-            elide_before = count
+        # A small window can overflow on the recent messages alone. Give those up one at a time as
+        # well, but never the newest message, which the model has not seen yet.
+        while total / ratio > prompt_limit_tokens and elide_before < count - 1:
+            elide_before += 1
             total = chars(elide_before, drop_before)
         if total / ratio > prompt_limit_tokens:
             raise ContextOverflowPrevented(

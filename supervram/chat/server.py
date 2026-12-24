@@ -24,6 +24,7 @@ import uuid
 from pathlib import Path
 
 import agent_tools
+import launch_config
 import remote_provider
 from context_manager import ContextConfig, ContextOverflowPrevented, assemble_append_only
 from context_manager.service import ContextService
@@ -55,28 +56,11 @@ APP_LOG_PATH = ROOT / "logs" / "app.log"
 def ctx_size_for(model_id: str) -> int:
     return CTX_SIZE_OVERRIDES.get(model_id, CTX_SIZE_DEFAULT)
 
-# MoE fallback ladders: each entry is extra CLI args tried in order until one boots without an
-# early crash (out-of-memory shows up as the process exiting within a few seconds).
-MOE_FAST_LADDER = [
-    ["-ngl", "999"],
-    ["-ngl", "999", "--n-cpu-moe", "4"],
-    ["-ngl", "999", "--n-cpu-moe", "8"],
-    ["-ngl", "999", "--n-cpu-moe", "14"],
-    ["-ngl", "999", "--n-cpu-moe", "20"],
-    ["-ngl", "999", "--n-cpu-moe", "30"],
-]
-MOE_TIERED_LADDER = [
-    ["-ngl", "999", "--moe-expert-storage", "cache", "--moe-expert-cache-size", "14336", "--moe-expert-direct-io"],
-    ["-ngl", "999", "--moe-expert-storage", "cache", "--moe-expert-cache-size", "8192", "--moe-expert-direct-io"],
-]
-DENSE_LADDER = [
-    ["-ngl", "999"],
-    ["-ngl", "60"],
-    ["-ngl", "45"],
-    ["-ngl", "32"],
-    ["-ngl", "20"],
-    ["-ngl", "10"],
-]
+
+def local_prompt_limit() -> int:
+    with state_lock:
+        ctx_size = state["ctx_size"] or CTX_SIZE_DEFAULT
+    return ctx_size - min(8192, ctx_size // 4)  # the rest is for thinking and output
 
 state_lock = threading.Lock()
 gen_lock = threading.Lock()
@@ -244,7 +228,7 @@ def try_launch(model_path, ctx_size, extra_args, log_f, my_gen):
            "--reasoning-format", "deepseek", "--threads", "12"] + extra_args
     log_f.write(f"\n\n=== launching: {' '.join(cmd)} ===\n")
     log_f.flush()
-    p = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, env={**launch_config.LAUNCH_ENV, **os.environ})
     proc_holder["proc"] = p
     deadline = time.time() + 90
     while time.time() < deadline:
@@ -290,13 +274,7 @@ def load_model_bg(model_id, mode, my_gen):
                 with state_lock:
                     state.update(loading=False, error=f"model not found: {model_id}")
             return
-        moe = m["kind"] == "moe"
-        if moe and mode == "tiered":
-            ladder = MOE_TIERED_LADDER
-        elif moe:
-            ladder = MOE_FAST_LADDER
-        else:
-            ladder = DENSE_LADDER
+        ladder = launch_config.ladder(model_id, m["kind"], mode, m["size_gib"], launch_config.available_ram_gib())
         ctx_size = ctx_size_for(model_id)
         Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
         result = "crashed"
@@ -535,10 +513,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             workspace_root = body.get("workspace_root")
             session_id = body.get("session_id") or "default"
             messages = body.get("messages") or []
-            if body.get("remote"):
+            if body.get("append_only"):
+                limit = remote_provider.prompt_limit_tokens() if body.get("remote") else local_prompt_limit()
                 try:
                     return self._json(assemble_append_only(
-                        messages, remote_provider.prompt_limit_tokens(),
+                        messages, limit,
                         body.get("compaction"), body.get("chars_per_token")))
                 except ContextOverflowPrevented as e:
                     return self._json({"error": str(e), "overflow": True}, 413)
@@ -563,8 +542,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return self._json({"error": f"unknown tool '{name}'"}, 400)
             with state_lock:
                 remote = bool(body.get("remote")) or state["remote"]
+            # One read should not fill a small local window; the model pages through long files.
+            max_chars = agent_tools.MAX_READ_CHARS if remote else min(agent_tools.MAX_READ_CHARS, local_prompt_limit())
             try:
-                result = agent_tools.DISPATCH[name](root, args, remote)
+                result = agent_tools.DISPATCH[name](root, args, remote, max_chars)
             except Exception as e:
                 result = {"error": f"tool '{name}' failed: {e}"}
             if result.get("error"):
