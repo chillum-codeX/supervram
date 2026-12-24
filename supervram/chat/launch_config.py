@@ -24,7 +24,6 @@ CACHE_MIB = (14336, 8192)
 # Matches the benchmark runs. Harmless for the other configurations.
 LAUNCH_ENV = {"SVRAM_SCORE_DECAY": "0.99"}
 RAM_HEADROOM_GIB = 6
-SPECULATE = ["--spec-default"]  # n-gram speculation: drafts text that repeats the prompt
 
 
 def available_ram_gib():
@@ -55,6 +54,19 @@ def candidates(kind, mode, size_gib, ram_gib):
     ladder = _tiered(ZEROCOPY) if ram_gib >= size_gib + RAM_HEADROOM_GIB else []
     ladder += _tiered(DIRECT_IO)
     return [args + TURBO for args in ladder] if mode == "turbo" else ladder
+
+
+def speculate(args):
+    """Flags that draft text repeating the context, checked by the model, so nothing approximate is added.
+
+    The cache tiers only take short batches (one token plus the draft): 8 for zero-copy, 4 for SSD
+    streaming. Longer ones bypass the cache. Without a cache, llama-server's long drafts are fine.
+    """
+    longest = 7 if "--moe-expert-zerocopy" in args else 3 if "--moe-expert-storage" in args else None
+    if longest is None:
+        return ["--spec-default"]
+    lookup = min(4, longest)
+    return ["--spec-type", "ngram-simple", "--spec-ngram-simple-size-n", str(lookup), "--spec-ngram-simple-size-m", str(longest)]
 
 
 def _load_tuned():

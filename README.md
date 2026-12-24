@@ -105,8 +105,8 @@ python3 supervram/chat/server.py --port 8788
 
 ## Architecture
 
-Ten patches on top of a pinned llama.cpp revision (`ce8caa6e`), each independently buildable and
-bit-exact-verified before the next was built on top of it:
+Eleven patches on top of a pinned llama.cpp revision (`ce8caa6e`), each independently buildable.
+`0001`-`0010` were bit-exact-verified before the next was built on top:
 
 | Patch | What it adds |
 |---|---|
@@ -118,6 +118,7 @@ bit-exact-verified before the next was built on top of it:
 | `0006` | Pinned host buffer support for `--override-tensor` |
 | `0007`&ndash;`0009` | Zero-copy expert tier: experts stay in pinned host RAM, GPU reads them in place, with background promotion, warm-start, and cache-aware routing bias |
 | `0010` | Confidence-gated speculative prefetch (classic tier) — see Result 2 above |
+| `0011` | Zero-copy tier accepts up to 8 tokens per pass, so short speculative drafts use the cache. Compiled, not yet run on a GPU: [research note](supervram/docs/RESEARCH_SPECULATION.md) |
 
 Every patch is a real `git diff`, reproducible from a clean checkout via `scripts/setup_llama_cpp.sh`.
 
@@ -148,7 +149,7 @@ every command behind every number in this README is listed there, exact flags in
 
 ```
 supervram/
-├── third_party/llama.cpp/     pinned upstream + patches 0001-0010 applied
+├── third_party/llama.cpp/     pinned upstream + patches 0001-0011 applied
 ├── patches/                   the 10 patches, each a plain git diff
 ├── src/svram_verify.cpp       correctness + benchmark harness (the bit-exactness oracle)
 ├── scripts/                   quantization, tracing, ablation, and analysis tooling

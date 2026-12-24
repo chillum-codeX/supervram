@@ -95,9 +95,10 @@ after loading are slower here. Fast is the better mode for Qwen3.6-35B-A3B.
 python3 chat/tune.py Qwen3-30B-A3B-Q8_0.gguf                  # Tiered; also --mode fast or --mode turbo
 ```
 
-Run it with the chat server stopped. It measures each setting on an agent-like task, tries n-gram speculation on the best
-one (this helps when the model rewrites code it has just read), and saves the winner to `chat/tuned.json`, which the UI then
-tries first.
+Run it with the chat server stopped. It measures each setting on editing code and on writing new text, then tries short
+lookup drafts on the best one, which help when the model rewrites code it has just read. The winner goes to
+`chat/tuned.json`, which the UI then tries first. Drafting with the zero-copy cache needs `llama-server` built with
+patch 0011; without it, drafts run on the CPU and the tuner will simply not pick them.
 
 ### Why agent steps are fast
 

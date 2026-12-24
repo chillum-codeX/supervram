@@ -1518,7 +1518,7 @@ void llm_graph_input_moe_bias::set_input(const llama_ubatch * ubatch) {
 }
 
 ggml_tensor * llm_graph_context::build_moe_cache_bias(int il) const {
-    if (cparams.moe_expert_cache_bias <= 0.0f || n_tokens != 1 || sched == nullptr || !ggml_backend_sched_expert_cache_enabled(sched)) {
+    if (cparams.moe_expert_cache_bias <= 0.0f || n_tokens > 8 /* short speculative drafts included */ || sched == nullptr || !ggml_backend_sched_expert_cache_enabled(sched)) {
         return nullptr;
     }
     llm_graph_input_moe_bias * inp = const_cast<llm_graph_context *>(this)->inp_moe_bias;

@@ -580,6 +580,10 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int 
     return 1;
 }
 
+#ifndef MMVQ_ZC_PF_DIST
+#define MMVQ_ZC_PF_DIST 8
+#endif
+
 // L2 prefetch for the zero-copy expert tier (weights read from pinned host RAM over PCIe)
 static __device__ __forceinline__ void mmvq_zc_prefetch(const void * p) {
     asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
@@ -742,9 +746,6 @@ static __global__ void mul_mat_vec_q(
         // zero-copy expert tier: the weights may sit in pinned host RAM (read over PCIe). Ask for upcoming blocks early so many
         // PCIe requests are in flight; this hides the read latency that the narrow 2-byte loads of small quant blocks cannot.
         if (per_expert_ptr) {
-#ifndef MMVQ_ZC_PF_DIST
-#define MMVQ_ZC_PF_DIST 8
-#endif
             const int kbx_pf = kbx + MMVQ_ZC_PF_DIST*blocks_per_iter;
             if (kbx_pf < blocks_per_row_x) {
 #pragma unroll
@@ -929,8 +930,22 @@ static __global__ void mul_mat_vec_q_moe(
     const uint32_t channel_x = ids[channel_dst + token_idx * ids_stride];
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
+    // zero-copy expert tier: this expert's weights live wherever the pointer table says
+    const bool per_expert_ptr = fusion.x_ptrs != nullptr;
+    if (per_expert_ptr) {
+        vx = fusion.x_ptrs[channel_x];
+        if constexpr (has_fusion) {
+            if (fusion.gate_ptrs != nullptr) {
+                vgate = fusion.gate_ptrs[channel_x];
+            }
+        }
+        if (fusion.x_cnt != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
+            atomicAdd(fusion.x_cnt + channel_x, 1u); // usage signal for the promotion step, once per token
+        }
+    }
+
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
-    const int kbx_offset  = channel_x*stride_channel_x + row0*stride_row_x;
+    const int kbx_offset  = (per_expert_ptr ? 0 : channel_x*stride_channel_x) + row0*stride_row_x;
 
     // partial sum for each thread
     float tmp[c_rows_per_block] = {0.0f};
@@ -939,6 +954,23 @@ static __global__ void mul_mat_vec_q_moe(
     for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1);
         const int kqs = vdr * (threadIdx.x % (qi/vdr));
+
+        // same early L2 prefetch of pinned host RAM as in mul_mat_vec_q
+        if (per_expert_ptr) {
+            const int kbx_pf = kbx + MMVQ_ZC_PF_DIST*blocks_per_iter;
+            if (kbx_pf < blocks_per_row_x) {
+#pragma unroll
+                for (int i = 0; i < c_rows_per_block; ++i) {
+                    const size_t off_pf = (size_t)(kbx_offset + i*stride_row_x + kbx_pf) * ggml_cuda_type_traits<type>::bs;
+                    mmvq_zc_prefetch((const char *) vx + off_pf);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            mmvq_zc_prefetch((const char *) vgate + off_pf);
+                        }
+                    }
+                }
+            }
+        }
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
@@ -1186,11 +1218,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
-        mul_mat_vec_q_moe_launch<type>(
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+        // The kernel takes a limited number of tokens per launch. Only pointer-table nodes can exceed it: they have no other path.
+        const int max_tokens = get_mmvq_mmid_max_batch(type, cc);
+        for (int t = 0; t < ncols_dst; t += max_tokens) {
+            mul_mat_vec_q_moe_launch<type>(
+                vx, (const block_q8_1 *) vy + (size_t) t*stride_col_y, ids + (size_t) t*ids_stride, fusion,
+                dst + (size_t) t*stride_col_dst, ncols_x, nchannels_y_fd, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                std::min(max_tokens, ncols_dst - t), ids_stride, warp_size, nchannels_dst, stream);
+        }
         return;
     }
 
@@ -1482,7 +1519,7 @@ void ggml_cuda_mul_mat_vec_q(
             x_cnt = dst->src[4];
         }
         if (x_tbl) {
-            GGML_ASSERT(ids && dst->ne[2] == 1 && "per-expert pointer tables support one token per call");
+            GGML_ASSERT(ids && dst->ne[2] <= MMVQ_MAX_BATCH_SIZE);
             GGML_ASSERT(x_tbl->type == GGML_TYPE_I64);
             fusion_local.x_ptrs = (const void * const *) x_tbl->data;
             if (x_cnt) {
@@ -1498,7 +1535,7 @@ void ggml_cuda_mul_mat_vec_q(
 
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
+        GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc) || fusion_local.x_ptrs);
         GGML_ASSERT(  ids || dst->ne[1] == 1);
         // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
         // non-negligible for some models such as gpt-oss-20b

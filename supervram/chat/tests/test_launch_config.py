@@ -40,6 +40,14 @@ class LaunchConfigTests(unittest.TestCase):
         self.assertNotIn(best, launch_config.ladder("m.gguf", "moe", "tiered", 30, 20))
         self.assertNotEqual(launch_config.ladder("m.gguf", "moe", "fast", 30, 110)[0], best)
 
+    def test_drafts_fit_the_batch_limit_of_the_cache(self):
+        for args in launch_config.candidates("moe", "tiered", 30, 110):
+            flags = launch_config.speculate(args)
+            lookup, draft = int(flags[-3]), int(flags[-1])
+            self.assertLessEqual(1 + draft, 8 if "--moe-expert-zerocopy" in args else 4)
+            self.assertLessEqual(lookup, draft)  # llama-server drops drafts shorter than the lookup
+        self.assertEqual(launch_config.speculate(["-ngl", "999"]), ["--spec-default"])
+
     def test_damaged_tuned_file_is_ignored(self):
         launch_config.TUNED_PATH.write_text("{")
         self.assertTrue(launch_config.ladder("m.gguf", "dense", "fast", 17, 110))

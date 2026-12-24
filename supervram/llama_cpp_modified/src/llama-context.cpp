@@ -281,6 +281,7 @@ llama_context::llama_context(
     cparams.moe_expert_zerocopy     = params.moe_expert_zerocopy;
     cparams.moe_expert_cache_bias   = params.moe_expert_cache_bias;
     cparams.moe_expert_cache_bias_mul = params.moe_expert_cache_bias_mul;
+    cparams.moe_expert_scheduler    = params.moe_expert_scheduler;
     if (model.moe_expert_storage() == LLAMA_MOE_EXPERT_STORAGE_CACHE && cparams.moe_expert_cache_bytes == 0) {
         cparams.moe_expert_cache_bytes = 8ull * 1024 * 1024 * 1024;
         LLAMA_LOG_WARN("%s: moe_expert_storage = cache but no cache size given, using %zu MiB\n", __func__, cparams.moe_expert_cache_bytes / 1024 / 1024);
@@ -630,6 +631,7 @@ void llama_context::sched_set_expert_cache() {
         /*.staging_bytes  =*/ (size_t) std::max<int32_t>(0, cparams.moe_expert_staging_mib) << 20,
         /*.trace_path     =*/ cparams.moe_expert_trace,
         /*.zero_copy      =*/ cparams.moe_expert_zerocopy,
+        /*.scheduler      =*/ cparams.moe_expert_scheduler == LLAMA_MOE_EXPERT_SCHEDULER_ASS ? GGML_SCHED_EXPERT_SCHEDULER_ASS : GGML_SCHED_EXPERT_SCHEDULER_OFF,
     };
     ggml_backend_sched_set_expert_cache(sched.get(), &xc);
 }
@@ -3739,6 +3741,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_expert_cache_bias_mul   =*/ 0,
         /*.moe_expert_cache_bias       =*/ 0.0f,
         /*.moe_expert_zerocopy         =*/ 0,
+        /*.moe_expert_scheduler        =*/ LLAMA_MOE_EXPERT_SCHEDULER_OFF,
         /*.embeddings                  =*/ false,
         /*.offload_kqv                 =*/ true,
         /*.no_perf                     =*/ true,

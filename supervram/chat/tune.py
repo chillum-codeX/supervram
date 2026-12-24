@@ -6,8 +6,9 @@
 
 Stop the chat server first: both use the same port and the GPU. Each candidate is started with the
 context size the UI uses and given the same agent-like work: a long prompt of source code, then a
-request to repeat part of it with a small change. Candidates are ranked by the time of a typical
-agent step, NEW_TOKENS of new prompt plus OUT_TOKENS of output.
+request to repeat part of it with a small change (edit) and one to explain it (new text). Candidates
+are ranked by the time of a typical agent step: NEW_TOKENS of new prompt plus OUT_TOKENS of output,
+half edit and half new text.
 """
 import argparse
 import json
@@ -37,9 +38,17 @@ def measure(ctx_size):
     reply, prefill = complete(messages, 8)
     messages += [{"role": "assistant", "content": reply}, {"role": "user", "content":
                  "Repeat the first 60 lines of the code above exactly, but rename every variable called `path` to `location`."}]
-    _, decode = complete(messages, OUT_TOKENS)
-    return {"prompt_tps": round(prefill["prompt_per_second"], 1), "decode_tps": round(decode["predicted_per_second"], 1),
-            "step_s": round(NEW_TOKENS / prefill["prompt_per_second"] + OUT_TOKENS / decode["predicted_per_second"], 2)}
+    text, edit = complete(messages, OUT_TOKENS)
+    messages[-1] = {"role": "user", "content": "Explain in plain prose, without quoting code, how the code above works and how you would improve it."}
+    _, new = complete(messages, OUT_TOKENS)
+    prompt_tps, edit_tps, new_tps = prefill["prompt_per_second"], edit["predicted_per_second"], new["predicted_per_second"]
+    return text, {"prompt_tps": round(prompt_tps, 1), "edit_tps": round(edit_tps, 1), "new_text_tps": round(new_tps, 1),
+            "step_s": round(NEW_TOKENS / prompt_tps + OUT_TOKENS / 2 / edit_tps + OUT_TOKENS / 2 / new_tps, 2)}
+
+
+def same_start(a, b, chars=200):
+    """Drafting must not change what a greedy model writes. Rounding can flip a late token, never the start."""
+    return a[:chars] == b[:chars]
 
 
 def main():
@@ -56,16 +65,18 @@ def main():
     ladder = launch_config.candidates(model["kind"], args.mode, model["size_gib"], launch_config.available_ram_gib())
     results, generation = [], server.bump_gen()
 
-    def trial(flags):
+    def trial(flags, reference=None):
         print(f"{' '.join(flags)}\n    ", end="", flush=True)
         try:
             with open(server.LOG_PATH, "a") as log:
                 status = server.try_launch(model["path"], ctx_size, flags, log, generation)
             if status != "ready":
                 return print(f"did not start ({status})")
-            result = measure(ctx_size)
-            print(f"prompt {result['prompt_tps']} tok/s, decode {result['decode_tps']} tok/s, typical step {result['step_s']} s")
-            results.append((result["step_s"], flags, result))
+            text, result = measure(ctx_size)
+            print(f"prompt {result['prompt_tps']} tok/s, edit {result['edit_tps']} tok/s, new text {result['new_text_tps']} tok/s, typical step {result['step_s']} s")
+            if reference is not None and not same_start(text, reference):
+                return print("    REJECTED: drafting changed the output. Please report this; the settings above stay in use.")
+            results.append((result["step_s"], flags, result, text))
         except (OSError, KeyError, ValueError, ZeroDivisionError) as e:
             print(f"failed while running: {e}")
         finally:
@@ -79,8 +90,9 @@ def main():
             break
     if not results:
         sys.exit(f"no configuration started; see {server.LOG_PATH}")
-    trial(min(results)[1] + launch_config.SPECULATE)
-    _, best, result = min(results)
+    _, fastest, _, text = min(results, key=lambda r: r[0])
+    trial(fastest + launch_config.speculate(fastest), reference=text)
+    _, best, result, _ = min(results, key=lambda r: r[0])
     launch_config.save_tuned(args.model, args.mode, best, result)
     print(f"\nsaved for {args.mode} mode: {' '.join(best)}")
 
