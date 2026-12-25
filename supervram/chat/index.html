@@ -73,6 +73,7 @@
   .model-card .meta { font-size: 10.5px; color: var(--text-dim); font-family: var(--mono); margin-top: 3px; display: flex; gap: 6px; align-items: center; }
   .tag { display: inline-block; padding: 1px 6px; border-radius: 5px; font-size: 9.5px; font-weight: 650; letter-spacing: 0.03em; }
   .tag.moe { background: color-mix(in srgb, var(--accent) 20%, transparent); color: var(--accent); }
+  .tag.remote { background: color-mix(in srgb, var(--ok) 20%, transparent); color: var(--ok); }
   .tag.dense { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
 
   .mode-row { display: flex; gap: 6px; }
@@ -326,7 +327,7 @@
 <div id="sidebar">
   <div>
     <h1>SuperVRAM Chat</h1>
-    <div class="sub">local models, one GPU</div>
+    <div class="sub">local models, one GPU — or Kimi with 1M context</div>
   </div>
 
   <div class="section">
@@ -349,12 +350,18 @@
       <div class="wpath" id="wsPath" style="display:none"></div>
       <button class="browse-btn" id="browseBtn">📁 Browse…</button>
     </div>
-    <div class="hint">Every file the agent reads or writes is locked to this folder — it cannot see or touch anything outside it. Edits are always shown as a diff for you to approve before anything is written.</div>
+    <div class="hint">Every file the agent reads or writes is locked to this folder — it cannot see or touch anything outside it. Edits are shown as a diff for you to approve before anything is written.</div>
+    <div class="toggle-row">
+      <span style="font-size:12.5px">Auto-approve edits</span>
+      <label class="switch"><input type="checkbox" id="autoApprove"><span class="slider"></span></label>
+    </div>
+    <div class="hint" id="autoApproveHint" style="display:none">Edits are written to this folder without asking, and there is no undo here — commit your work first. Git, CI, editor-config and credential files still wait for you. Turns off when you reload or change folder.</div>
   </div>
 
   <div class="section">
     <div class="label">Model</div>
     <div id="modelList"></div>
+    <div class="hint" id="remoteHint" style="display:none"></div>
   </div>
 
   <div class="section">
@@ -367,8 +374,9 @@
     <div class="mode-row">
       <div class="mode-btn active" data-mode="fast">Fast</div>
       <div class="mode-btn" data-mode="tiered">Tiered (SuperVRAM)</div>
+      <div class="mode-btn" data-mode="turbo">Turbo</div>
     </div>
-    <div class="hint" id="modeHint">Fast: as much as fits on the GPU directly. Tiered: this project's VRAM+RAM+SSD expert cache — the thing this whole repo is for.</div>
+    <div class="hint" id="modeHint">Fast: as much as fits on the GPU directly. Tiered: this project's VRAM+RAM+SSD expert cache — the thing this whole repo is for. Turbo: Tiered, but prefers experts already in VRAM; faster, with slightly different output.</div>
   </div>
 
   <div class="section">
@@ -383,7 +391,7 @@
       <option value="high">High effort</option>
       <option value="xhigh">Very high effort</option>
     </select>
-    <div class="hint">Qwen3's own thinking trace, shown collapsed above each answer. This is a soft, prompt-level control, not a hard limit.</div>
+    <div class="hint" id="thinkHint">Qwen3's own thinking trace, shown collapsed above each answer. This is a soft, prompt-level control, not a hard limit.</div>
   </div>
 
   <button id="newchat">+ New chat</button>
@@ -452,6 +460,11 @@ let browserCwd = null;
 let currentCtxSize = 32768;
 let longContextModelId = null;
 let longContextSize = null;
+const REMOTE_ID = 'remote:kimi'; // served through this page's own origin, see remote_provider.py
+let remoteReady = false; // the loaded model is the remote one
+// Saved with the conversation so a reopened session sends the identical, still-cached prompt.
+let agentState = newAgentState();
+function newAgentState() { return {model: null, compaction: null, charsPerToken: null, cost: 0}; }
 
 try { workspaceRoot = localStorage.getItem('svram_workspace') || null; } catch (e) { /* private mode etc. */ }
 
@@ -471,7 +484,7 @@ document.querySelectorAll('.app-mode-btn').forEach(el => el.onclick = () => {
 function updateCodingModelHint() {
   const hint = $('codingModelHint');
   if (!hint) return;
-  const show = isAgentMode() && longContextModelId && selectedModelId !== longContextModelId;
+  const show = isAgentMode() && longContextModelId && selectedModelId !== longContextModelId && selectedModelId !== REMOTE_ID;
   hint.style.display = show ? 'block' : 'none';
   if (show) {
     const m = models.find(x => x.id === longContextModelId);
@@ -520,13 +533,22 @@ async function browseTo(path) {
   $('browserList').querySelectorAll('.browser-row').forEach(el => el.onclick = () => browseTo(el.dataset.nav));
 }
 
-$('browseBtn').onclick = openBrowser;
+$('browseBtn').onclick = () => { if (!streaming) openBrowser(); }; // never move a running agent to another folder
+
+// Deliberately not remembered: each page load and each folder starts with manual approval.
+function setAutoApprove(on) {
+  $('autoApprove').checked = on;
+  $('autoApproveHint').style.display = on ? 'block' : 'none';
+}
+$('autoApprove').onchange = () => setAutoApprove($('autoApprove').checked);
+setAutoApprove(false); // browsers may restore a checkbox across a reload
 $('browserCancel').onclick = () => $('browserOverlay').classList.remove('show');
 $('browserSelect').onclick = async () => {
   const r = await fetch('/api/workspace/select', {method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({path: browserCwd})});
   const d = await r.json();
   if (d.ok) {
+    if (d.path !== workspaceRoot) setAutoApprove(false);
     workspaceRoot = d.path;
     try { localStorage.setItem('svram_workspace', workspaceRoot); } catch (e) {}
     updateWorkspaceBox();
@@ -586,12 +608,13 @@ function renderHistoryList() {
 
 async function saveHistory() {
   if (!history.length) return;
+  const saving = history;
   const firstUser = history.find(m => m.role === 'user');
   const title = firstUser ? firstUser.content.slice(0, 60) : 'Untitled';
   const r = await fetch('/api/history', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({id: currentConvId, title, model_name: $('headerModel').textContent, messages: history})});
+    body: JSON.stringify({id: currentConvId, title, model_name: $('headerModel').textContent, messages: history, agent_state: agentState})});
   const d = await r.json();
-  currentConvId = d.id;
+  if (history === saving) currentConvId = d.id; // "New chat" may have been pressed meanwhile
   fetchHistoryList();
 }
 
@@ -602,6 +625,9 @@ async function loadConversation(id) {
   const conv = await r.json();
   currentConvId = conv.id;
   history = conv.messages || [];
+  agentState = Object.assign(newAgentState(), conv.agent_state);
+  contextSessionId = null;
+  updateInputHint();
   $('messages').innerHTML = '';
   if (!history.length) {
     $('messages').innerHTML = '<div class="empty-state" id="emptyState">Empty chat.</div>';
@@ -615,7 +641,8 @@ async function loadConversation(id) {
 async function deleteConversation(id) {
   await fetch('/api/history/' + id, {method: 'DELETE'});
   if (id === currentConvId) {
-    currentConvId = null; history = [];
+    if (streaming) stopStreaming();
+    currentConvId = null; history = []; agentState = newAgentState(); updateInputHint();
     $('messages').innerHTML = '<div class="empty-state" id="emptyState">Pick a model on the left to get started.</div>';
   }
   fetchHistoryList();
@@ -630,15 +657,39 @@ async function fetchModels() {
   longContextSize = d.long_context_size;
   renderModelList();
   updateCodingModelHint();
+  updateReasoningControls();
 }
 
 function renderModelList() {
   $('modelList').innerHTML = models.map(m => `
     <div class="model-card ${m.id === selectedModelId ? 'active' : ''}" data-id="${m.id}">
       <div class="name">${m.name}</div>
-      <div class="meta"><span class="tag ${m.kind}">${m.kind === 'moe' ? 'MoE' : 'Dense'}</span><span>${m.size_gib} GB</span></div>
-    </div>`).join('') || '<div class="hint">No .gguf files found in ~/models</div>';
+      <div class="meta"><span class="tag ${m.kind}">${{moe: 'MoE', dense: 'Dense', remote: 'Remote'}[m.kind]}</span><span>${m.kind === 'remote' ? formatTokens(m.ctx_size) + ' context' + (m.configured ? '' : ' · needs KIMI_API_KEY') : m.size_gib + ' GB'}</span></div>
+    </div>`).join('') + (models.some(m => m.kind !== 'remote') ? '' : '<div class="hint">No .gguf files found in ~/models</div>');
   document.querySelectorAll('.model-card').forEach(el => el.onclick = () => selectModel(el.dataset.id));
+}
+
+function formatTokens(n) { return n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : Math.round(n / 1000) + 'k'; }
+
+// Kimi K3.1 Pro always thinks and has three levels; local models keep their toggle and four levels.
+function updateReasoningControls() {
+  const remote = selectedModelId === REMOTE_ID;
+  const wasRemote = $('thinkLevel').dataset.remote === '1';
+  const entry = models.find(m => m.id === REMOTE_ID);
+  $('remoteHint').style.display = remote ? 'block' : 'none';
+  if (remote && entry) $('remoteHint').textContent =
+    `Messages, file contents the agent reads, and search results are sent to ${entry.host}. Files that look like credentials are withheld.`;
+  $('thinkToggle').disabled = remote;
+  if (remote === wasRemote) return;
+  $('thinkLevel').dataset.remote = remote ? '1' : '';
+  if (remote) $('thinkToggle').checked = true;
+  const levels = remote ? [['low', 'Low effort'], ['high', 'High effort'], ['max', 'Max effort']]
+    : [['low', 'Low effort'], ['medium', 'Medium effort'], ['high', 'High effort'], ['xhigh', 'Very high effort']];
+  $('thinkLevel').innerHTML = levels.map(([v, label]) => `<option value="${v}">${label}</option>`).join('');
+  $('thinkLevel').value = remote ? 'high' : 'medium';
+  $('thinkHint').textContent = remote
+    ? 'This model always thinks. Pick a level before you start: changing it mid-session makes the whole prompt bill at the uncached price once.'
+    : "Qwen3's own thinking trace, shown collapsed above each answer. This is a soft, prompt-level control, not a hard limit.";
 }
 
 async function selectModel(id) {
@@ -648,6 +699,7 @@ async function selectModel(id) {
   $('modeSection').style.display = (m && m.kind === 'moe') ? 'flex' : 'none';
   renderModelList();
   updateCodingModelHint();
+  updateReasoningControls();
   closeSidebarIfNarrow();
   await fetch('/api/select', {method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({model_id: id, mode: selectedMode})});
@@ -693,13 +745,16 @@ async function pollStatus() {
       overlay.classList.remove('show');
       currentReady = true;
       if (s.ctx_size) currentCtxSize = s.ctx_size;
+      remoteReady = !!s.remote;
       // the ready model may have been loaded by another tab/script/curl call rather than this
       // page's own selectModel() -- keep the sidebar highlight and coding-model hint in sync.
       if (s.model_id && s.model_id !== selectedModelId) {
         selectedModelId = s.model_id;
         renderModelList();
+        updateReasoningControls();
       }
       updateCodingModelHint();
+      updateInputHint();
     } else {
       dot.className = 'dot'; txt.textContent = 'no model loaded';
       overlay.classList.remove('show');
@@ -734,6 +789,8 @@ $('newchat').onclick = () => {
   history = [];
   currentConvId = null;
   contextSessionId = null;
+  agentState = newAgentState();
+  updateInputHint();
   $('messages').innerHTML = '<div class="empty-state" id="emptyState">New chat.</div>';
   renderHistoryList();
 };
@@ -826,23 +883,31 @@ function logAppError(kind, detail) {
 
 // message placeholder (ph), and accumulates any tool_calls (OpenAI-style streaming deltas arrive
 // as partial fragments per tool-call index, so arguments must be concatenated across chunks).
-async function streamCompletion(apiMessages, extra, ph) {
-  let content = '', reasoning = '', timings = null, ttftMs = null;
+async function streamCompletion(apiMessages, extra, ph, remote = false) {
+  let content = '', reasoning = '', timings = null, ttftMs = null, usage = null, finishReason = null;
   const toolCallsAcc = [];
   const t0 = performance.now();
   abortCtrl = new AbortController();
-  const resp = await fetch(`http://localhost:${chatPort}/v1/chat/completions`, {
+  const resp = await fetch(remote ? '/api/remote/chat/completions' : `http://localhost:${chatPort}/v1/chat/completions`, {
     method: 'POST', signal: abortCtrl.signal,
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(Object.assign({messages: apiMessages, stream: true}, extra))
   });
   if (!resp.ok) {
-    let detail = '';
-    try { detail = (await resp.json()).error?.message || await resp.text(); } catch (e) { /* body already consumed or not JSON */ }
-    console.error('chat completion request failed', resp.status, detail, JSON.stringify(apiMessages), JSON.stringify(extra));
+    let detail = '', errorType = '';
+    try {
+      const body = await resp.text();
+      detail = body;
+      const error = JSON.parse(body).error;
+      detail = error?.message || body; errorType = error?.type || '';
+    } catch (e) { /* not JSON: keep the raw text */ }
+    console.error('chat completion request failed', resp.status, detail);
     logAppError('completion_error', {status: resp.status, detail, message_count: apiMessages.length,
       approx_chars: JSON.stringify(apiMessages).length, extra});
-    throw new Error(`server returned ${resp.status}${detail ? ': ' + detail : ''}`);
+    const err = new Error(`server returned ${resp.status}${detail ? ': ' + detail : ''}`);
+    err.retryable = (resp.status === 429 && errorType !== 'exceeded_current_quota_error') || resp.status >= 500;
+    err.retryAfterMs = (parseFloat(resp.headers.get('Retry-After')) || 0) * 1000;
+    throw err;
   }
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
@@ -859,6 +924,10 @@ async function streamCompletion(apiMessages, extra, ph) {
       if (payload === '[DONE]') continue;
       try {
         const j = JSON.parse(payload);
+        // the last chunk (usage, timings) may have no choices at all, so read it before looking for a delta
+        usage = j.usage || j.choices?.[0]?.usage || usage;
+        finishReason = j.choices?.[0]?.finish_reason || finishReason;
+        timings = j.timings || timings;
         const delta = j.choices?.[0]?.delta;
         if (!delta) continue;
         if (delta.reasoning_content) {
@@ -870,7 +939,6 @@ async function streamCompletion(apiMessages, extra, ph) {
           content += delta.content;
           if (ph) ph.bubble.textContent = content;
         }
-        if (j.timings) timings = j.timings;
         if (delta.tool_calls) {
           for (const tc of delta.tool_calls) {
             const idx = tc.index ?? 0;
@@ -884,8 +952,101 @@ async function streamCompletion(apiMessages, extra, ph) {
       } catch (e) { /* ignore partial/malformed chunk */ }
     }
   }
-  return {content, reasoning, toolCalls: toolCallsAcc.filter(Boolean), timings, ttftMs};
+  if (remote && !finishReason) {
+    const err = new Error('the connection dropped before the response finished');
+    err.retryable = true;
+    throw err;
+  }
+  return {content, reasoning, toolCalls: toolCallsAcc.filter(Boolean), timings, ttftMs, usage, finishReason};
 }
+
+function resetPlaceholder(ph) {
+  ph.bubble.textContent = ''; ph.body.textContent = ''; ph.details.style.display = 'none';
+}
+
+// One step against the remote model, retried through rate limits, overload and dropped
+// connections so a long run survives them. Safe to repeat: nothing enters history until it returns.
+const REMOTE_MAX_ATTEMPTS = 8;
+async function remoteCompletion(hist, systemPrompt, extra, ph, run) {
+  const assembled = await assembleAppendOnly(hist, systemPrompt, true);
+  if (run.stopped) throw new DOMException('stopped', 'AbortError');
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const result = await streamCompletion(assembled.messages, extra, ph, true);
+      recordUsage(result.usage, assembled, run, true);
+      return result;
+    } catch (e) {
+      // fetch() reports a network failure as TypeError
+      const retryable = e.retryable || e instanceof TypeError;
+      if (e.name === 'AbortError' || !retryable || attempt === REMOTE_MAX_ATTEMPTS) throw e;
+      logAppError('remote_retry', {message: e.message, attempt});
+      const waitMs = Math.max(e.retryAfterMs || 0, Math.min(60000, 1000 * 2 ** attempt));
+      resetPlaceholder(ph);
+      ph.bubble.textContent = `[${e.message} — retrying in ${Math.round(waitMs / 1000)}s, attempt ${attempt + 1} of ${REMOTE_MAX_ATTEMPTS}]`;
+      await run.sleep(waitMs);
+      if (run.stopped) throw new DOMException('stopped', 'AbortError');
+      resetPlaceholder(ph);
+    }
+  }
+}
+
+// Sends the whole history, so each request extends the last one and only the new part has to be
+// processed (or paid for). See context_manager/append_only.py.
+async function assembleAppendOnly(hist, systemPrompt, remote) {
+  const state = agentState;
+  if (state.model !== selectedModelId) { // another model has another window and tokenizer
+    Object.assign(state, {model: selectedModelId, compaction: null, charsPerToken: null});
+  }
+  const messages = hist.filter(m => m.role !== 'assistant' || m.content || m.tool_calls).map(m => {
+    const out = {role: m.role, content: m.content || ''};
+    if (m.role === 'tool') out.tool_call_id = m.tool_call_id;
+    if (m.role === 'assistant' && m.reasoning) out.reasoning_content = m.reasoning; // Kimi requires its thinking back; local chat templates use what they need
+    if (m.tool_calls) out.tool_calls = m.tool_calls;
+    return out;
+  });
+  if (systemPrompt) messages.unshift({role: 'system', content: systemPrompt});
+  const resp = await fetch('/api/context/assemble', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({append_only: true, remote, messages, compaction: state.compaction, chars_per_token: state.charsPerToken})});
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data.error || `context assembly returned ${resp.status}`);
+  state.compaction = data.compaction;
+  if (data.compacted) logAppError('context_compacted', {compaction: data.compaction, estimated_tokens: data.estimated_tokens});
+  return data;
+}
+
+function recordUsage(usage, assembled, run, remote) {
+  if (!usage || !usage.prompt_tokens) return;
+  // Real tokens for text of known length: what the next step's size estimate is based on.
+  agentState.charsPerToken = assembled.prompt_chars / usage.prompt_tokens;
+  const cached = usage.prompt_tokens_details?.cached_tokens ?? usage.cached_tokens ?? 0;
+  const pricing = models.find(m => m.id === REMOTE_ID)?.pricing;
+  if (remote && pricing) agentState.cost += ((usage.prompt_tokens - cached) * pricing.input + cached * pricing.cached
+    + (usage.completion_tokens || 0) * pricing.output) / 1e6;
+  run.usageText = `context ${formatTokens(usage.prompt_tokens)} / ${formatTokens(currentCtxSize)} · ${Math.round(100 * cached / usage.prompt_tokens)}% cached`;
+  updateInputHint(run);
+}
+
+function updateInputHint(run) {
+  if (streaming && !run) return; // a run in progress owns this line
+  const parts = [];
+  if (run?.step) parts.push(`step ${run.step} / ${run.maxSteps}`);
+  if (run?.usageText) parts.push(run.usageText);
+  if (remoteReady && agentState.cost) parts.push(`about $${agentState.cost.toFixed(2)} this chat`);
+  $('inputhint').textContent = parts.join(' · ') || 'Enter to send · Shift+Enter for a new line';
+}
+
+// Stop has to work between requests too: while a tool runs, a diff waits, or a retry sleeps.
+function newRun() {
+  const run = {stopped: false, step: 0, maxSteps: 0, usageText: '', onStop: new Set()};
+  run.stop = () => { run.stopped = true; for (const f of [...run.onStop]) f(); };
+  run.sleep = ms => new Promise(resolve => {
+    const done = () => { clearTimeout(timer); run.onStop.delete(done); resolve(); };
+    const timer = setTimeout(done, ms);
+    run.onStop.add(done);
+  });
+  return run;
+}
+let activeRun = null;
 
 async function send() {
   const text = $('input').value.trim();
@@ -895,28 +1056,33 @@ async function send() {
   history.push({role: 'user', content: text, reasoning: ''});
 
   streaming = true;
+  const run = activeRun = newRun();
   $('sendbtn').textContent = '■'; $('sendbtn').classList.add('stop'); $('sendbtn').disabled = false;
   $('input').disabled = true;
   try {
-    if (appMode === 'coding') await runAgentTurn(CODING_SYSTEM_PROMPT, 'coding_turn_error');
-    else if (appMode === 'rnd') await runAgentTurn(RND_SYSTEM_PROMPT, 'rnd_turn_error');
-    else await runChatTurn();
+    if (appMode === 'coding') await runAgentTurn(CODING_SYSTEM_PROMPT, 'coding_turn_error', run);
+    else if (appMode === 'rnd') await runAgentTurn(RND_SYSTEM_PROMPT, 'rnd_turn_error', run);
+    else await runChatTurn(run);
   } finally {
     streaming = false;
     $('sendbtn').textContent = '↑'; $('sendbtn').classList.remove('stop');
     $('input').disabled = false;
     updateInputEnabled();
+    updateInputHint();
     saveHistory();
   }
 }
 
-async function runChatTurn() {
+async function runChatTurn(run) {
+  const hist = history;
   const thinkOn = $('thinkToggle').checked;
   const reasoning_effort = thinkOn ? $('thinkLevel').value : 'none';
   const ph = addAssistantPlaceholder();
   let content = '', reasoning = '', timings = null, ttftMs = null;
   try {
-    ({content, reasoning, timings, ttftMs} = await streamCompletion(history.map(m => ({role: m.role, content: m.content})), {reasoning_effort}, ph));
+    ({content, reasoning, timings, ttftMs} = remoteReady
+      ? await remoteCompletion(hist, null, {reasoning_effort}, ph, run)
+      : await streamCompletion(hist.map(m => ({role: m.role, content: m.content})), {reasoning_effort}, ph));
     renderMetrics(ph, timings, ttftMs);
   } catch (e) {
     if (e.name !== 'AbortError') {
@@ -924,11 +1090,12 @@ async function runChatTurn() {
       logAppError('chat_turn_error', {message: e.message});
     }
   } finally {
-    history.push({role: 'assistant', content, reasoning});
+    hist.push({role: 'assistant', content, reasoning});
   }
 }
 
 function stopStreaming() {
+  if (activeRun) activeRun.stop();
   if (abortCtrl) abortCtrl.abort();
 }
 
@@ -936,6 +1103,7 @@ function stopStreaming() {
 // and diff-approval mechanism; only the system prompt (and therefore behavior) differs -----------
 
 const MAX_AGENT_TURNS = 8;
+const MAX_REMOTE_AGENT_TURNS = 200; // each step costs money; "continue" picks up where it stopped
 let toolSchemas = [];
 
 // Rough chars-per-token estimate -- good enough for a soft budget, not meant to be exact.
@@ -977,8 +1145,8 @@ const CODING_SYSTEM_PROMPT =
   'You are a careful local coding assistant working inside one folder the user selected as ' +
   'their workspace. You have tools to look at and edit files in it, and nothing outside it. ' +
   'Always use list_dir/read_file/search_files to look at relevant files before proposing a ' +
-  'change. When editing, call write_file with the file\'s COMPLETE new content, not a partial ' +
-  'patch -- the person reviews a diff and approves or rejects it before anything is written, ' +
+  'change. For a small change to an existing file call edit_file with the exact text to replace; ' +
+  'for a new file or a rewrite call write_file with the file\'s COMPLETE new content -- the person reviews a diff and approves or rejects it before anything is written, ' +
   'so a rejected or still-pending change is not yet real. Be concise in your final answers.';
 
 // R&D agent: deliberately NOT the coding assistant's "be conservative, match existing style"
@@ -1017,12 +1185,21 @@ function getContextSessionId() {
   return contextSessionId;
 }
 
-// Assembles the request's message list via the server-side context manager: exact-tokenizer
+async function assembleLocal(hist, systemPrompt) {
+  try {
+    return await assembleAppendOnly(hist, systemPrompt, false);
+  } catch (e) { // does not fit even when compacted: select and summarize instead
+    logAppError('append_only_failed', {message: e.message});
+    return {messages: await assembleAgentMessages(systemPrompt, hist)};
+  }
+}
+
+// Fallback for when the history cannot fit. Assembles the message list via the server-side context manager: exact-tokenizer
 // budget accounting (llama-server's own /tokenize, not a chars/4 guess), structured session
 // memory, code retrieval, and content-addressed archiving of large tool output -- see
 // server.py's get_context_manager. Falls back to the old local estimate-based trim if the
 // orchestrator's context service is unreachable, so a turn never just fails outright.
-async function assembleAgentMessages(systemPrompt) {
+async function assembleAgentMessages(systemPrompt, history) {
   const sys = {role: 'system', content: systemPrompt};
   const raw = history.map(m => {
     if (m.role === 'tool') return {role: 'tool', tool_call_id: m.tool_call_id, content: m.content};
@@ -1056,8 +1233,11 @@ function renderDiffLines(diffText) {
   }).join('');
 }
 
-function renderDiffCard(staged) {
-  return new Promise(resolve => {
+function renderDiffCard(staged, run) {
+  return new Promise(resolvePromise => {
+    const resolve = approved => { run.onStop.delete(onStop); resolvePromise(approved); };
+    const onStop = () => card.querySelector('.diff-reject').onclick();
+    run.onStop.add(onStop);
     $('emptyState')?.remove();
     const row = document.createElement('div');
     row.className = 'msg-row assistant';
@@ -1070,18 +1250,21 @@ function renderDiffCard(staged) {
     row.appendChild(card);
     $('messages').appendChild(row);
     $('messages').scrollTop = $('messages').scrollHeight;
-    card.querySelector('.diff-approve').onclick = () => {
+    const approve = label => {
       card.querySelector('.diff-actions').remove();
-      const r = document.createElement('div'); r.className = 'diff-resolved approved'; r.textContent = '✓ Approved — written to disk';
+      const r = document.createElement('div'); r.className = 'diff-resolved approved'; r.textContent = label;
       card.appendChild(r);
       resolve(true);
     };
+    card.querySelector('.diff-approve').onclick = () => approve('✓ Approved — written to disk');
     card.querySelector('.diff-reject').onclick = () => {
       card.querySelector('.diff-actions').remove();
       const r = document.createElement('div'); r.className = 'diff-resolved rejected'; r.textContent = '✕ Rejected — not written';
       card.appendChild(r);
       resolve(false);
     };
+    // Read per edit, so switching it off mid-run takes effect at the next one.
+    if ($('autoApprove').checked && !run.stopped && !staged.manual_review) approve('✓ Auto-approved — written to disk');
   });
 }
 
@@ -1108,21 +1291,27 @@ function renderToolChip(name, args) {
   return {chip, body, statusEl: chip.querySelector('.tc-status')};
 }
 
-async function runToolCall(tc) {
-  let args = {};
-  try { args = JSON.parse(tc.function.arguments || '{}'); } catch (e) { /* malformed args -> treat as empty */ }
+async function runToolCall(tc, run, remote) {
   const name = tc.function.name;
-  if (name === 'write_file') {
+  let args;
+  try { args = JSON.parse(tc.function.arguments || '{}'); } catch (e) {
+    // Usually a response cut off at the output limit. Don't run half a call, and don't leave
+    // invalid JSON in history where a later request would be rejected for it.
+    tc.function.arguments = '{}';
+    return 'Error: the arguments were not valid JSON, so the tool was not run. If the content was long, use edit_file or split it into smaller files.';
+  }
+  if (name === 'write_file' || name === 'edit_file') {
     let staged;
     try {
       staged = await fetch('/api/tool/execute', {method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({workspace_root: workspaceRoot, name, arguments: args})}).then(r => r.json());
+        body: JSON.stringify({workspace_root: workspaceRoot, name, arguments: args, remote})}).then(r => r.json());
     } catch (e) { return 'Error staging change: ' + e.message; }
     if (staged.error) {
       const c = renderToolChip(name, args); c.statusEl.textContent = 'error'; c.body.classList.add('open'); c.body.textContent = staged.error;
       return 'Error: ' + staged.error;
     }
-    const approved = await renderDiffCard(staged);
+    const approved = await renderDiffCard(staged, run);
+    if (run.stopped) return 'Not written: the user stopped the run.';
     if (!approved) return 'The user rejected this change. Do not write this file; ask what they want instead if relevant.';
     const applied = await fetch('/api/tool/apply_write', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({workspace_root: workspaceRoot, path: staged.path, content: staged.content})}).then(r => r.json());
@@ -1132,7 +1321,7 @@ async function runToolCall(tc) {
   let r;
   try {
     r = await fetch('/api/tool/execute', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({workspace_root: workspaceRoot, name, arguments: args})}).then(x => x.json());
+      body: JSON.stringify({workspace_root: workspaceRoot, name, arguments: args, remote})}).then(x => x.json());
   } catch (e) { r = {error: e.message}; }
   const text = r.result || r.error || '(no output)';
   chip.statusEl.textContent = r.error ? 'error' : 'done';
@@ -1140,37 +1329,59 @@ async function runToolCall(tc) {
   return text;
 }
 
-async function runAgentTurn(systemPrompt, errorLogKind) {
+async function runAgentTurn(systemPrompt, errorLogKind, run) {
   if (!workspaceRoot) {
     addMessage('assistant', 'No workspace folder selected yet — click "Browse…" in the sidebar under Workspace folder to pick one first.');
     return;
   }
+  // Fixed for the whole run: "New chat" replaces history, and another tab can switch the model.
+  const hist = history;
+  const remote = remoteReady;
   const thinkOn = $('thinkToggle').checked;
-  const reasoning_effort = thinkOn ? $('thinkLevel').value : 'none';
-  for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
+  const extra = {reasoning_effort: thinkOn ? $('thinkLevel').value : 'none', tools: toolSchemas, tool_choice: 'auto'};
+  run.maxSteps = remote ? MAX_REMOTE_AGENT_TURNS : MAX_AGENT_TURNS;
+  for (let turn = 0; turn < run.maxSteps; turn++) {
+    if (run.stopped) return;
+    run.step = turn + 1;
+    updateInputHint(run);
     const ph = addAssistantPlaceholder();
     let result;
     try {
-      const apiMessages = await assembleAgentMessages(systemPrompt);
-      result = await streamCompletion(apiMessages, {reasoning_effort, tools: toolSchemas, tool_choice: 'auto'}, ph);
+      if (remote) result = await remoteCompletion(hist, systemPrompt, extra, ph, run);
+      else {
+        const assembled = await assembleLocal(hist, systemPrompt);
+        if (run.stopped) throw new DOMException('stopped', 'AbortError');
+        result = await streamCompletion(assembled.messages, {...extra, stream_options: {include_usage: true}}, ph);
+        if (assembled.prompt_chars) recordUsage(result.usage, assembled, run, false);
+      }
     } catch (e) {
       if (e.name === 'AbortError') { ph.wrap.parentElement.remove(); return; }
-      ph.bubble.textContent = '[error: ' + e.message + ']';
+      ph.bubble.textContent = '[error: ' + e.message + ']' + (remote ? ' Say "continue" to resume from the last completed step.' : '');
       logAppError(errorLogKind, {message: e.message, turn});
       return;
     }
     if (!result.content && !result.toolCalls.length) ph.wrap.parentElement.remove();
     else if (!result.toolCalls.length) renderMetrics(ph, result.timings, result.ttftMs);
     const histMsg = {role: 'assistant', content: result.content, reasoning: result.reasoning};
-    if (result.toolCalls.length) histMsg.tool_calls = result.toolCalls.map(tc => ({id: tc.id, type: 'function', function: tc.function}));
-    history.push(histMsg);
-    if (!result.toolCalls.length) return; // plain answer, no more tool calls -- turn is done
+    if (!result.toolCalls.length) {
+      hist.push(histMsg);
+      if (result.finishReason === 'length') addMessage('assistant', '(cut off at the output limit — say "continue")');
+      return; // plain answer, no more tool calls -- turn is done
+    }
+    histMsg.tool_calls = result.toolCalls.map(tc => ({id: tc.id, type: 'function', function: tc.function}));
+    const toolMsgs = [];
     for (const tc of result.toolCalls) {
-      const resultText = await runToolCall(tc);
-      history.push({role: 'tool', tool_call_id: tc.id, content: resultText});
+      // every call needs an answer, or the provider rejects the next request
+      const content = run.stopped ? 'Not run: the user stopped the run.' : await runToolCall(tc, run, remote);
+      toolMsgs.push({role: 'tool', tool_call_id: tc.id, content});
+    }
+    // Together, so a save or a reload never sees a call without its result.
+    hist.push(histMsg, ...toolMsgs);
+    if (remote && hist === history) {
+      try { await saveHistory(); } catch (e) { logAppError('history_save_failed', {message: e.message}); }
     }
   }
-  addMessage('assistant', `(stopped after ${MAX_AGENT_TURNS} tool-calling steps to avoid a runaway loop — say "continue" if it needs more)`);
+  addMessage('assistant', `(stopped after ${run.maxSteps} tool-calling steps to avoid a runaway loop — say "continue" if it needs more)`);
 }
 
 $('menuBtn').onclick = () => { $('sidebar').classList.add('open'); $('sidebarScrim').style.display = 'block'; };

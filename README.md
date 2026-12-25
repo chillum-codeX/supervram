@@ -85,13 +85,17 @@ A local, dark-themed chat interface sits on top of the cache — pick a model, l
   MoE/dense with its size.
 - **Fast / Tiered (SuperVRAM) mode** — Fast fits as much as possible directly on the GPU; Tiered
   routes through this project's own VRAM+RAM+SSD expert cache.
+  **Turbo** is Tiered with cache-aware routing: faster, output differs slightly. `chat/tune.py` finds the best
+  settings for your machine.
 - **Chat / Coding agent / R&D Agent** — three modes: a plain chat, a sandboxed file-editing coding
-  agent (diffs require your approval before anything is written), and an uncensored R&D agent for
+  agent (diffs require your approval before anything is written, unless you turn on auto-approve), and an uncensored R&D agent for
   open technical exploration.
 - **Real metrics, not estimates** — time-to-first-token and tokens/sec under every reply, parsed
   directly from `llama-server`'s own per-request timings.
 - **Long-context routing** — automatically offers to switch to a higher-context model when a
   coding session's context is about to overflow.
+- **Kimi K3.1 Pro, 1M context** — an optional remote model for long coding sessions, with a prompt layout built for
+  prefix caching and resume after every step. See [`chat/README.md`](supervram/chat/README.md).
 
 ```bash
 # from the repo root
@@ -101,8 +105,8 @@ python3 supervram/chat/server.py --port 8788
 
 ## Architecture
 
-Ten patches on top of a pinned llama.cpp revision (`ce8caa6e`), each independently buildable and
-bit-exact-verified before the next was built on top of it:
+Eleven patches on top of a pinned llama.cpp revision (`ce8caa6e`), each independently buildable.
+`0001`-`0010` were bit-exact-verified before the next was built on top:
 
 | Patch | What it adds |
 |---|---|
@@ -114,6 +118,7 @@ bit-exact-verified before the next was built on top of it:
 | `0006` | Pinned host buffer support for `--override-tensor` |
 | `0007`&ndash;`0009` | Zero-copy expert tier: experts stay in pinned host RAM, GPU reads them in place, with background promotion, warm-start, and cache-aware routing bias |
 | `0010` | Confidence-gated speculative prefetch (classic tier) — see Result 2 above |
+| `0011` | Zero-copy tier accepts up to 8 tokens per pass, so short speculative drafts use the cache. Compiled, not yet run on a GPU: [research note](supervram/docs/RESEARCH_SPECULATION.md) |
 
 Every patch is a real `git diff`, reproducible from a clean checkout via `scripts/setup_llama_cpp.sh`.
 
@@ -144,7 +149,7 @@ every command behind every number in this README is listed there, exact flags in
 
 ```
 supervram/
-├── third_party/llama.cpp/     pinned upstream + patches 0001-0010 applied
+├── third_party/llama.cpp/     pinned upstream + patches 0001-0011 applied
 ├── patches/                   the 10 patches, each a plain git diff
 ├── src/svram_verify.cpp       correctness + benchmark harness (the bit-exactness oracle)
 ├── scripts/                   quantization, tracing, ablation, and analysis tooling
