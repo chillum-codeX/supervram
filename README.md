@@ -130,6 +130,14 @@ separately.
 
 ## Quickstart
 
+One command builds everything, downloads the model if it is missing (about 33 GB), tunes and starts the UI:
+
+```bash
+supervram/scripts/install_local.sh
+```
+
+Or step by step:
+
 ```bash
 git clone https://github.com/chillum-codeX/supervram.git
 cd supervram/supervram
