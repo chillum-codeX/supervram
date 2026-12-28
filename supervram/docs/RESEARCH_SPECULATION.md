@@ -2,8 +2,30 @@
 
 Question: Qwen3-30B-A3B Q8_0 (30 GiB) on a 24 GB RTX 3090 with a 32k context. What limits decode speed now, and what beats it?
 
-Status: the model and trace results below are reproducible with `python3 scripts/research_speculation.py`. Patch 0011 compiles
-for `sm_86` and its kernel logic was checked on a CPU emulation. **It has not run on a GPU yet; every tok/s figure for it is a projection.**
+**Result: drafting on the zero-copy cache made edits slower on the RTX 3090, so the projection in section 3 was wrong.**
+Section 0 has the measurements. The trace results are reproducible with `scripts/research_speculation.py` and
+`scripts/research_admission.py`.
+
+## 0. Measured on the RTX 3090 (PCIe 3.0 slot), 2026-12-28
+
+`chat/tune.py`, one run per setting, zero-copy with a 14 GiB cache, 192 promotions per step, experts pinned
+(`--load-mode none`):
+
+| Mode | edit tok/s | edit with drafts of 7 | new text tok/s |
+|---|---:|---:|---:|
+| Tiered (exact) | **38.1** | 27.3 | 32.8 |
+| Turbo (bias 0.01) | **61.8** | 42.0 | 20.4 |
+
+- Patch 0011 works (it runs, and drafting was not rejected) but does not pay off. 93% of drafted tokens were accepted, so
+  a drafted step took up to about 0.25 s where section 3 assumed about 0.06 s.
+- Part of the gap: section 3 charged one PCIe transfer per distinct missing expert. In fact every token that uses it reads it
+  again, and it is then copied to VRAM as well. On the traces that is 218 transfers per 8-token step instead of 93, or about
+  0.12 s. The rest is unexplained.
+- The undrafted 38.1 tok/s agrees with the 40.2 tok/s `svram-verify` benchmark. The "52" in section 3 came from short prompts.
+- **Turbo writes new text slower from RAM (20.4) than from the SSD (40.5).** Likely cause: the zero-copy tier admits an expert
+  only if its decayed use count beats the one it replaces, and `SVRAM_SCORE_DECAY=0.99` remembers about 100 steps. The SSD
+  tier always admits. Replaying a change of topic, 0.99 misses 26 experts per token for the first 128 tokens, 0.97 or lower
+  about 18. The effect with the bias on cannot be replayed from the traces and still has to be measured.
 
 ## 1. The time goes to two things
 
@@ -25,7 +47,7 @@ On the recorded routing traces, new text misses 19.5 experts per token. Where th
 
 Dead end: loading the experts used last time before they are needed. It finds at most 44% of the misses and mostly loads wrong ones.
 
-## 3. Projection (exact output, tokens/s)
+## 3. Projection (exact output, tokens/s), refuted by section 0
 
 Compute per drafted token is not measured, so three values are shown.
 
@@ -47,9 +69,9 @@ undrafted runs. `chat/tune.py` rejects drafting if the start of a greedy answer 
 
 ## 5. Next experiments, in order
 
-1. Rebuild and run `chat/tune.py` on the 3090. Edit speed under about 80 tok/s with drafting means section 3 is wrong; the
-   extra compute per drafted token is the first suspect.
-2. Raise `SVRAM_PROMOTE_PER_STEP`. The limit of 48 promotions per pass was chosen for one token; an 8-token pass misses about 98.
+1. Tune Tiered and Turbo with `SVRAM_SCORE_DECAY` at 0.97 and 0.9 (environment variable, no rebuild).
+2. Copy missing experts to VRAM once before an 8-token pass, as the SSD tier does, instead of reading them in place per token.
+   Only worth building if a profile of a drafted step shows that the time is PCIe reads.
 3. The early PCIe prefetch looks 8 loop steps ahead, but a 2048-wide Q8_0 row has only 8 steps, so by arithmetic it never
    fires on this model. Try `-DCMAKE_CUDA_FLAGS=-DMMVQ_ZC_PF_DIST=2`. The gap to the 11.8-12.1 GB/s copy rate is about 12%.
 4. A trained draft head (EAGLE-3 or similar; the pinned llama.cpp has the option) is the way to speed up new text.

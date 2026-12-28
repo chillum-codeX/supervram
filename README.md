@@ -118,7 +118,7 @@ Eleven patches on top of a pinned llama.cpp revision (`ce8caa6e`), each independ
 | `0006` | Pinned host buffer support for `--override-tensor` |
 | `0007`&ndash;`0009` | Zero-copy expert tier: experts stay in pinned host RAM, GPU reads them in place, with background promotion, warm-start, and cache-aware routing bias |
 | `0010` | Confidence-gated speculative prefetch (classic tier) — see Result 2 above |
-| `0011` | Zero-copy tier accepts up to 8 tokens per pass, so short speculative drafts use the cache. Compiled, not yet run on a GPU: [research note](supervram/docs/RESEARCH_SPECULATION.md) |
+| `0011` | Zero-copy tier accepts up to 8 tokens per pass, so short speculative drafts use the cache. Works on the 3090 but was slower than no drafting there, so it stays off: [research note](supervram/docs/RESEARCH_SPECULATION.md) |
 
 Every patch is a real `git diff`, reproducible from a clean checkout via `scripts/setup_llama_cpp.sh`.
 
