@@ -12,6 +12,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#include "ggml-backend-expert-scheduler.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -798,6 +799,7 @@ struct ggml_backend_sched_split {
 
 // expert cache (SuperVRAM): compact device slots for host-resident MoE expert weights
 #define GGML_SCHED_EXPERT_CACHE_PAD 512 // extra zeroed bytes after the last slot (MMQ reads a little past the end)
+#define GGML_SCHED_EXPERT_CACHE_MAX_BATCH_ZC 8 // zero-copy tier: one token plus a short speculative draft (the CUDA vector kernels stop at 8)
 #define GGML_SCHED_EXPERT_CACHE_MAX_BATCH 4 // larger batches need most experts of every layer: use the regular offload path
 
 // on-disk location of host expert weights (registered by the model loader)
@@ -912,6 +914,7 @@ struct ggml_backend_sched_expert_tensor {
     std::vector<uint64_t> last_use;             // [n_slots]   tick of last use
     std::vector<uint32_t> use_count;            // [n_slots]
     uint64_t              tick = 0;
+    std::vector<float>    spec_score;           // ASS: decayed per-expert recency/frequency, [n_expert], independent of slot residency (classic/direct-io tier; layer/kind below are reused, previously zero-copy-only)
 
     // per-graph tensors, live in sched->ctx and are rebuilt by ggml_backend_sched_split_graph
     struct ggml_tensor * slots_view = nullptr;  // {ne0, ne1, n_slots} on the device, pre-allocated in `buffer`
@@ -979,6 +982,7 @@ struct ggml_backend_sched_expert_cache {
     FILE *   trace          = nullptr;          // SVRAM_TRACE=<file>: one line per (token, layer): "<layer> <distinct expert ids>"
     bool     direct_io      = false;
     int      io_threads     = 8;
+    ggml_backend_sched_expert_scheduler scheduler = GGML_SCHED_EXPERT_SCHEDULER_OFF; // ASS: classic/direct-io tier only, see SVRAM_SCHEDULER
     size_t   staging_bytes  = 128u << 20;
     bool     staging_busy   = false;            // async copies from the staging buffer may still be in flight
     uint8_t * staging       = nullptr;          // 4 KiB aligned view into staging_buf (or into staging_heap)
@@ -989,6 +993,39 @@ struct ggml_backend_sched_expert_cache {
     ggml_expert_io_pool * pool = nullptr;
 #endif
 
+    // ASS: confidence-gated speculative prefetch (classic/direct-io tier). The background
+    // spec_worker thread only ever reads bytes into a job's own staging buffer via pread() --
+    // it never touches cache bookkeeping (slot_of_expert/expert_of_slot/last_use/etc.), which
+    // stays single-threaded on the main compute thread inside
+    // ggml_backend_sched_expert_cache_spec_commit(), exactly like the zero-copy tier's
+    // promote() two-phase "commit previous, then issue new" pattern -- this avoids any data
+    // race on the arrays plan() also reads/writes, at the cost of a possibly-wasted read if a
+    // real miss claims the same slot/expert before the speculative copy commits (tracked in
+    // spec_wasted, not a correctness bug).
+    struct ggml_spec_job {
+        ggml_backend_sched_expert_tensor * et = nullptr;
+        int64_t   expert = -1;
+        int       victim = -1;
+        int64_t   evicted_expert = -1;  // the slot's occupant at submit time (-1 = was empty); re-verified unchanged at commit
+        uint64_t  evicted_last_use = 0; // et.last_use[victim] at submit time; if it advanced by commit time, the occupant was
+                                         // genuinely touched again in between (a real hit) even though it's still the same
+                                         // expert -- must not evict something just legitimately used
+        uint8_t * staging = nullptr;   // owned by the job; malloc'd O_DIRECT-aligned buffer of staging_len bytes
+        uint64_t  offset_aligned = 0;  // 4 KiB aligned file offset the read starts at
+        size_t    staging_len = 0;     // 4 KiB aligned read length (>= head + et->expert_size)
+        size_t    head = 0;            // byte offset within `staging` where the expert's actual data starts
+        size_t    need = 0;            // head + et->expert_size -- bytes that must be present (read_full's short-read check)
+        bool      ok = false;          // read succeeded
+    };
+    svram::SpeculativeGate * spec_gate = nullptr;
+    std::thread              spec_worker;
+    std::mutex                spec_mtx;
+    std::condition_variable   spec_cv;
+    std::vector<ggml_spec_job *> spec_queue;  // jobs waiting for the worker (protected by spec_mtx)
+    std::vector<ggml_spec_job *> spec_done;   // jobs completed, awaiting main-thread commit (protected by spec_mtx)
+    bool     spec_stop = false;
+    double   spec_drive_bytes_per_sec = 2.4e9; // SVRAM_SPEC_DRIVE_GBPS overrides; used only for the gate's t_read budget math
+
     ~ggml_backend_sched_expert_cache() {
         if (worker.joinable()) {
             {
@@ -998,6 +1035,23 @@ struct ggml_backend_sched_expert_cache {
             wcv.notify_all();
             worker.join();
         }
+        if (spec_worker.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(spec_mtx);
+                spec_stop = true;
+            }
+            spec_cv.notify_all();
+            spec_worker.join();
+        }
+        for (ggml_spec_job * job : spec_queue) {
+            free(job->staging);
+            delete job;
+        }
+        for (ggml_spec_job * job : spec_done) {
+            free(job->staging);
+            delete job;
+        }
+        delete spec_gate;
         if (copy_backend) {
             ggml_backend_free(copy_backend);
         }
@@ -1144,7 +1198,7 @@ static struct ggml_tensor * ggml_backend_sched_expert_cache_weight(ggml_backend_
         return NULL;
     }
     // prompt processing: a big batch touches most experts of every layer, so a small slot cache cannot serve it
-    const int64_t max_batch = sched->expert_cache->zero_copy ? 1 : GGML_SCHED_EXPERT_CACHE_MAX_BATCH;
+    const int64_t max_batch = sched->expert_cache->zero_copy ? GGML_SCHED_EXPERT_CACHE_MAX_BATCH_ZC : GGML_SCHED_EXPERT_CACHE_MAX_BATCH;
     if (node->src[2] != NULL && node->src[2]->ne[1] > max_batch) {
         return NULL;
     }
@@ -1241,6 +1295,12 @@ static void ggml_backend_sched_expert_cache_desc_init(ggml_backend_sched_t sched
         if (ggml_backend_tensor_alloc(et.buffer, et.slots_persist, ggml_backend_buffer_get_base(et.buffer)) != GGML_STATUS_SUCCESS) {
             GGML_ABORT("%s: failed to bind the slot descriptor for %s\n", __func__, et.weight->name);
         }
+        // et.layer/et.kind were previously populated only by the zero-copy-only ctl_init() below;
+        // ASS (classic/direct-io tier) needs them too, so parse here where both modes run.
+        et.layer = -1;
+        sscanf(et.weight->name, "blk.%d.", &et.layer);
+        et.kind = strstr(et.weight->name, "gate_exps") ? 0 : strstr(et.weight->name, "up_exps") ? 1 : strstr(et.weight->name, "down_exps") ? 2 : -1;
+        et.spec_score.assign((size_t) et.n_expert, 0.0f);
     }
 }
 
@@ -1826,6 +1886,235 @@ static bool ggml_backend_sched_expert_cache_read_direct(
 #endif
 }
 
+// ASS: confidence-gated speculative prefetch, classic/direct-io tier only. See
+// docs/ASS_CPP_PORT_PROGRESS.md for the design and svram::SpeculativeGate (ggml-backend-expert-scheduler.h)
+// for the ported confidence-gate math. Everything below only runs when cache->scheduler ==
+// GGML_SCHED_EXPERT_SCHEDULER_ASS and cache->direct_io; it is inert (zero cost, zero behavior
+// change) otherwise.
+
+// background worker: pulls a job off spec_queue, reads its bytes with a plain blocking pread()
+// (reusing ggml_expert_io_pool::read_full so the O_DIRECT read path isn't duplicated), pushes the
+// completed job to spec_done. Never touches cache bookkeeping -- see the struct's own comment.
+static void ggml_backend_sched_expert_cache_spec_worker_loop(struct ggml_backend_sched_expert_cache * cache) {
+#if defined(__linux__)
+    for (;;) {
+        ggml_backend_sched_expert_cache::ggml_spec_job * job = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(cache->spec_mtx);
+            cache->spec_cv.wait(lock, [cache] { return cache->spec_stop || !cache->spec_queue.empty(); });
+            if (cache->spec_stop) {
+                return;
+            }
+            job = cache->spec_queue.back();
+            cache->spec_queue.pop_back();
+        }
+        job->ok = ggml_expert_io_pool::read_full({ job->et->src_fd, job->staging, job->offset_aligned, job->staging_len, job->need });
+        {
+            std::lock_guard<std::mutex> lock(cache->spec_mtx);
+            cache->spec_done.push_back(job);
+        }
+    }
+#else
+    GGML_UNUSED(cache);
+#endif
+}
+
+static void ggml_backend_sched_expert_cache_spec_ensure(struct ggml_backend_sched_expert_cache * cache) {
+    if (cache->spec_gate == nullptr) {
+        svram::SpeculativeGateConfig cfg; // defaults match the validated Python simulation's own defaults
+        cache->spec_gate = new svram::SpeculativeGate(cfg);
+        if (const char * env = getenv("SVRAM_SPEC_DRIVE_GBPS")) {
+            const double gbps = atof(env);
+            if (gbps > 0) {
+                cache->spec_drive_bytes_per_sec = gbps * 1e9;
+            }
+        }
+    }
+#if defined(__linux__)
+    if (!cache->spec_worker.joinable()) {
+        cache->spec_worker = std::thread([cache] { ggml_backend_sched_expert_cache_spec_worker_loop(cache); });
+    }
+#endif
+}
+
+// Main-thread only (called from plan(), before that tensor's real hit/miss resolution runs for
+// this step): commit any speculative reads the background worker finished since the last call.
+// Re-verifies both the expert and the victim slot are still free at commit time -- if a real
+// miss claimed either in the meantime, the read is discarded (spec_wasted), never overwriting
+// state a real access already established. A committed fill registers as a genuine hit if this
+// step's required-miss resolution (which runs right after this, still inside plan()) turns out
+// to need that exact expert.
+static void ggml_backend_sched_expert_cache_spec_commit(struct ggml_backend_sched_expert_cache * cache, ggml_backend_t split_backend) {
+#if defined(__linux__)
+    std::vector<ggml_backend_sched_expert_cache::ggml_spec_job *> done;
+    {
+        std::lock_guard<std::mutex> lock(cache->spec_mtx);
+        if (cache->spec_done.empty()) {
+            return;
+        }
+        done.swap(cache->spec_done);
+    }
+    for (ggml_backend_sched_expert_cache::ggml_spec_job * job : done) {
+        ggml_backend_sched_expert_tensor & et = *job->et;
+        // Re-verify BOTH sides are still exactly as they were when this job was submitted:
+        // the candidate itself must still be non-resident (a real miss may have fetched it since),
+        // and the victim slot must still hold whatever it held at submit time (job->evicted_expert,
+        // or -1 if it was empty) -- if a real access claimed either in the meantime, discard rather
+        // than clobber state a real access already established.
+        const bool still_valid = job->ok && et.slot_of_expert[job->expert] < 0
+            && et.expert_of_slot[job->victim] == job->evicted_expert
+            && et.last_use[job->victim] == job->evicted_last_use;
+        if (still_valid) {
+            ggml_backend_tensor_set_async(split_backend, et.slots_view ? et.slots_view : et.slots_persist,
+                job->staging + job->head, (size_t) job->victim * et.expert_size, et.expert_size);
+            if (job->evicted_expert >= 0) {
+                et.slot_of_expert[job->evicted_expert] = -1;
+            }
+            et.expert_of_slot[job->victim] = (int32_t) job->expert;
+            et.slot_of_expert[job->expert] = job->victim;
+            et.last_use[job->victim]       = et.tick; // pre-increment tick: stale relative to this step, evictable if truly needed
+            et.use_count[job->victim]      = 0;        // not yet actually used -- a speculative fill earns no LFU credit until a real hit touches it
+            cache->stats.spec_committed++;
+        } else {
+            cache->stats.spec_wasted++;
+        }
+        free(job->staging);
+        delete job;
+    }
+#else
+    GGML_UNUSED(cache); GGML_UNUSED(split_backend);
+#endif
+}
+
+// Main-thread only (called from plan(), after this step's real hit/miss resolution): decide
+// what to speculatively prefetch for this tensor's NEXT visit (one token from now) and submit
+// those reads to the background worker. See the module-top comment and
+// docs/ASS_CPP_PORT_PROGRESS.md for why this predicts same-layer/next-token reuse rather than a
+// genuine multi-layer lookahead (not physically available for batch=1 autoregressive decode).
+static void ggml_backend_sched_expert_cache_spec_generate(struct ggml_backend_sched_expert_cache * cache, ggml_backend_sched_expert_tensor & et) {
+#if defined(__linux__)
+    if (et.layer < 0 || et.kind < 0 || et.src_fd < 0) {
+        return; // needs both a parsed (layer,kind) identity and a direct-io source
+    }
+    ggml_backend_sched_expert_cache_spec_ensure(cache);
+    const int32_t gate_layer = et.layer * 3 + et.kind; // keeps gate/up/down confidence independent, see struct comment
+
+    // 1. decay the per-expert recency score, bump whatever this step actually used (cache->used
+    //    was just populated by the hit/miss resolution this function runs after).
+    const float decay = 0.9f;
+    std::vector<int32_t> chosen;
+    for (int64_t e = 0; e < et.n_expert; e++) {
+        if (cache->used[e]) {
+            et.spec_score[e] = et.spec_score[e] * decay + 1.0f;
+            chosen.push_back((int32_t) e);
+        } else {
+            et.spec_score[e] *= decay;
+        }
+    }
+
+    // 2. resolve whatever was predicted last visit against this visit's real outcome.
+    cache->spec_gate->observe(gate_layer, chosen);
+
+    // 3. candidates for the NEXT visit: highest spec_score among not-currently-resident experts.
+    const int top_k = cache->spec_gate->config().top_k;
+    std::vector<int32_t> ranked;
+    ranked.reserve((size_t) et.n_expert);
+    for (int64_t e = 0; e < et.n_expert; e++) {
+        if (et.slot_of_expert[e] < 0 && et.spec_score[e] > 0.0f) {
+            ranked.push_back((int32_t) e);
+        }
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [&et](int32_t a, int32_t b) { return et.spec_score[a] > et.spec_score[b]; });
+    if ((int) ranked.size() > top_k) {
+        ranked.resize((size_t) top_k);
+    }
+    cache->spec_gate->set_pending(gate_layer, ranked);
+    if (ranked.empty()) {
+        return;
+    }
+
+    // 4. gate: which of those candidates actually earn a speculative read against the shared budget.
+    std::vector<svram::SpeculativeCandidate> pool;
+    pool.reserve(ranked.size());
+    const double t_read = cache->spec_drive_bytes_per_sec > 0 ? (double) et.expert_size / cache->spec_drive_bytes_per_sec : 0.0;
+    for (int32_t e : ranked) {
+        pool.push_back({ gate_layer, e, t_read });
+    }
+    const auto decisions = cache->spec_gate->plan_window(pool, /*window_steps=*/top_k);
+
+    // 5. issue: prefer a genuinely empty slot; once the cache is warm (the common case -- an
+    //    empty-slots-only policy would leave this permanently inert once the cache fills, which
+    //    is exactly what an earlier version of this function did and was verified empirically to
+    //    never fire past the first couple of steps) fall back to evicting a slot NOT touched this
+    //    tick, using the exact same LRU/LFU comparison the required-miss path already trusts
+    //    (ggml_backend_sched_expert_cache_plan's own eviction loop above). This can still turn
+    //    out to be a mistake if the evicted expert is needed again soon -- that shows up as an
+    //    ordinary extra miss in the required path's own stats, not a correctness bug (re-verified
+    //    at commit time regardless, see spec_commit). `claimed` prevents two decisions in this
+    //    same call from picking the same victim slot.
+    const size_t align = 4096;
+    std::vector<bool> claimed(et.n_slots, false);
+    for (const auto & d : decisions) {
+        if (!d.fire) {
+            continue;
+        }
+        int victim = -1;
+        for (int s = 0; s < et.n_slots; s++) {
+            if (!claimed[s] && et.expert_of_slot[s] < 0) {
+                victim = s;
+                break;
+            }
+        }
+        if (victim < 0) {
+            for (int s = 0; s < et.n_slots; s++) {
+                if (claimed[s] || et.last_use[s] == et.tick) {
+                    continue; // already spoken for this call, or genuinely needed this step
+                }
+                if (victim < 0) {
+                    victim = s;
+                    continue;
+                }
+                const bool better = cache->params.policy == GGML_SCHED_EXPERT_CACHE_LFU
+                    ? (et.use_count[s] < et.use_count[victim] || (et.use_count[s] == et.use_count[victim] && et.last_use[s] < et.last_use[victim]))
+                    : (et.last_use[s] < et.last_use[victim]);
+                if (better) {
+                    victim = s;
+                }
+            }
+        }
+        if (victim < 0) {
+            break; // every slot is needed by this exact step; nothing safe to use
+        }
+        claimed[victim] = true;
+        const uint64_t off = et.src_offset + (uint64_t) d.key.expert * et.expert_size;
+        const uint64_t a   = off & ~(uint64_t) (align - 1);
+        const uint64_t end = (off + et.expert_size + align - 1) & ~(uint64_t) (align - 1);
+        auto * job = new ggml_backend_sched_expert_cache::ggml_spec_job();
+        job->et             = &et;
+        job->expert         = d.key.expert;
+        job->victim         = victim;
+        job->evicted_expert = et.expert_of_slot[victim];
+        job->evicted_last_use = et.last_use[victim];
+        job->offset_aligned = a;
+        job->staging_len    = (size_t) (end - a);
+        job->head            = (size_t) (off - a);
+        job->need            = job->head + et.expert_size;
+        if (posix_memalign((void **) &job->staging, align, job->staging_len) != 0) {
+            delete job;
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(cache->spec_mtx);
+            cache->spec_queue.push_back(job);
+        }
+        cache->spec_cv.notify_one();
+        cache->stats.spec_issued++;
+    }
+#else
+    GGML_UNUSED(cache); GGML_UNUSED(et);
+#endif
+}
+
 // classic slot cache (misses read from RAM or the SSD): fill the slots from a usage profile before the first prompt, reading the
 // experts from the model file with the direct-I/O path (or from the host mapping), so prompt batches can reuse them
 static double ggml_backend_sched_expert_cache_warm_classic(ggml_backend_sched_t sched, const char * path) {
@@ -1935,6 +2224,14 @@ static enum ggml_status ggml_backend_sched_expert_cache_plan(
         ggml_backend_tensor_get_async(ids_backend, ids, cache->ids_host.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(ids_backend);
         *prev_ids_tensor = ids;
+    }
+
+    // ASS: commit any speculative fills the background worker finished since this tensor was
+    // last visited, BEFORE this step's own hit/miss resolution runs -- so a speculative fill
+    // that happens to match what this step needs correctly registers as a hit below, not a
+    // redundant miss. See ggml_backend_sched_expert_cache_spec_commit's own comment.
+    if (cache->scheduler == GGML_SCHED_EXPERT_SCHEDULER_ASS && cache->direct_io) {
+        ggml_backend_sched_expert_cache_spec_commit(cache, split_backend);
     }
 
     const int64_t n_expert = et.n_expert;
@@ -2061,6 +2358,12 @@ static enum ggml_status ggml_backend_sched_expert_cache_plan(
     cache->stats.ids_uploads += 1;
     cache->stats.max_used_per_step = std::max<uint64_t>(cache->stats.max_used_per_step, (uint64_t) n_used);
     cache->stats.host_ms += (ggml_time_us() - t_start) / 1000.0;
+
+    // ASS: after this step's real needs are satisfied, decide what to speculatively prefetch
+    // for this tensor's next visit. See ggml_backend_sched_expert_cache_spec_generate.
+    if (cache->scheduler == GGML_SCHED_EXPERT_SCHEDULER_ASS && cache->direct_io) {
+        ggml_backend_sched_expert_cache_spec_generate(cache, et);
+    }
 
     return GGML_STATUS_SUCCESS;
 }
@@ -3612,6 +3915,12 @@ void ggml_backend_sched_set_expert_cache(ggml_backend_sched_t sched, const struc
     }
     const char * env_zc = getenv("SVRAM_ZEROCOPY");
     sched->expert_cache->zero_copy = params->zero_copy != 0 || (env_zc != nullptr && atoi(env_zc) != 0);
+    if (params->scheduler != GGML_SCHED_EXPERT_SCHEDULER_OFF) {
+        sched->expert_cache->scheduler = params->scheduler;
+    } else if (const char * env_sched = getenv("SVRAM_SCHEDULER")) {
+        sched->expert_cache->scheduler = (atoi(env_sched) != 0 || strcmp(env_sched, "ass") == 0)
+            ? GGML_SCHED_EXPERT_SCHEDULER_ASS : GGML_SCHED_EXPERT_SCHEDULER_OFF;
+    }
     // explicit parameters win, the SVRAM_* environment variables are the fallback
     const char * trace_path = params->trace_path != nullptr && params->trace_path[0] != '\0' ? params->trace_path : getenv("SVRAM_TRACE");
     if (trace_path != nullptr && trace_path[0] != '\0') {

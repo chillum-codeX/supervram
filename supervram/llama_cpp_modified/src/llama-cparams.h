@@ -63,6 +63,7 @@ struct llama_cparams {
     int32_t      moe_expert_zerocopy;
     float        moe_expert_cache_bias;
     int32_t      moe_expert_cache_bias_mul;
+    enum llama_moe_expert_scheduler moe_expert_scheduler;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
 

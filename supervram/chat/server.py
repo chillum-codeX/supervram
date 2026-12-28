@@ -3,6 +3,8 @@
 llama-server instance for whichever one is selected (only one large model fits in 24 GB VRAM at a
 time), and serves the chat UI. The UI itself talks directly to llama-server's own OpenAI-compatible
 API (streaming) on a fixed port -- this process only manages "which model is loaded" and "how".
+The exception is the remote Kimi model, whose traffic is relayed here to keep its API key out of
+the browser (remote_provider.py).
 
 No third-party dependencies. Run: python3 chat/server.py [--port 8788]
 """
@@ -15,13 +17,16 @@ import socketserver
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
 
 import agent_tools
-from context_manager import ContextConfig, ContextOverflowPrevented
+import launch_config
+import remote_provider
+from context_manager import ContextConfig, ContextOverflowPrevented, assemble_append_only
 from context_manager.service import ContextService
 
 ROOT = Path(__file__).resolve().parent
@@ -51,28 +56,11 @@ APP_LOG_PATH = ROOT / "logs" / "app.log"
 def ctx_size_for(model_id: str) -> int:
     return CTX_SIZE_OVERRIDES.get(model_id, CTX_SIZE_DEFAULT)
 
-# MoE fallback ladders: each entry is extra CLI args tried in order until one boots without an
-# early crash (out-of-memory shows up as the process exiting within a few seconds).
-MOE_FAST_LADDER = [
-    ["-ngl", "999"],
-    ["-ngl", "999", "--n-cpu-moe", "4"],
-    ["-ngl", "999", "--n-cpu-moe", "8"],
-    ["-ngl", "999", "--n-cpu-moe", "14"],
-    ["-ngl", "999", "--n-cpu-moe", "20"],
-    ["-ngl", "999", "--n-cpu-moe", "30"],
-]
-MOE_TIERED_LADDER = [
-    ["-ngl", "999", "--moe-expert-storage", "cache", "--moe-expert-cache-size", "14336", "--moe-expert-direct-io"],
-    ["-ngl", "999", "--moe-expert-storage", "cache", "--moe-expert-cache-size", "8192", "--moe-expert-direct-io"],
-]
-DENSE_LADDER = [
-    ["-ngl", "999"],
-    ["-ngl", "60"],
-    ["-ngl", "45"],
-    ["-ngl", "32"],
-    ["-ngl", "20"],
-    ["-ngl", "10"],
-]
+
+def local_prompt_limit() -> int:
+    with state_lock:
+        ctx_size = state["ctx_size"] or CTX_SIZE_DEFAULT
+    return ctx_size - min(8192, ctx_size // 4)  # the rest is for thinking and output
 
 state_lock = threading.Lock()
 gen_lock = threading.Lock()
@@ -102,6 +90,7 @@ state = {
     "attempt_note": None,
     "started_at": None,
     "ctx_size": None,
+    "remote": False,
 }
 proc_holder = {"proc": None}
 
@@ -239,7 +228,7 @@ def try_launch(model_path, ctx_size, extra_args, log_f, my_gen):
            "--reasoning-format", "deepseek", "--threads", "12"] + extra_args
     log_f.write(f"\n\n=== launching: {' '.join(cmd)} ===\n")
     log_f.flush()
-    p = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT)
+    p = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, env={**launch_config.LAUNCH_ENV, **os.environ})
     proc_holder["proc"] = p
     deadline = time.time() + 90
     while time.time() < deadline:
@@ -266,7 +255,18 @@ def load_model_bg(model_id, mode, my_gen):
         stop_current()
         with state_lock:
             state.update(loading=True, ready=False, error=None, model_id=model_id, mode=mode,
-                          attempt_note="starting...", started_at=time.time())
+                          attempt_note="starting...", started_at=time.time(),
+                          remote=model_id == remote_provider.REMOTE_MODEL_ID)
+        if model_id == remote_provider.REMOTE_MODEL_ID:
+            entry = remote_provider.model_entry()
+            with state_lock:
+                if entry["configured"]:
+                    state.update(loading=False, ready=True, model_name=entry["name"],
+                                 ctx_size=entry["ctx_size"], attempt_note=None)
+                else:
+                    state.update(loading=False, error="set KIMI_API_KEY in the environment and restart "
+                                                      "chat/server.py to use this model")
+            return
         models = {m["id"]: m for m in list_models()}
         m = models.get(model_id)
         if m is None:
@@ -274,13 +274,7 @@ def load_model_bg(model_id, mode, my_gen):
                 with state_lock:
                     state.update(loading=False, error=f"model not found: {model_id}")
             return
-        moe = m["kind"] == "moe"
-        if moe and mode == "tiered":
-            ladder = MOE_TIERED_LADDER
-        elif moe:
-            ladder = MOE_FAST_LADDER
-        else:
-            ladder = DENSE_LADDER
+        ladder = launch_config.ladder(model_id, m["kind"], mode, m["size_gib"], launch_config.available_ram_gib())
         ctx_size = ctx_size_for(model_id)
         Path(LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
         result = "crashed"
@@ -360,8 +354,12 @@ def history_write(body):
         "model_name": body.get("model_name"),
         "updated_at": time.time(),
         "messages": messages,
+        "agent_state": body.get("agent_state"),
     }
-    history_path(conv_id).write_text(json.dumps(data, indent=1))
+    # Agent runs save after every step, so never leave a half-written file behind.
+    tmp = HISTORY_DIR / f"{conv_id}.{uuid.uuid4().hex}.tmp"
+    tmp.write_text(json.dumps(data, indent=1))
+    tmp.replace(history_path(conv_id))
     return conv_id
 
 
@@ -373,6 +371,23 @@ def history_delete(conv_id):
     return False
 
 
+def is_local_request(client_ip, headers):
+    """This server reads and writes files and spends API credit without a login, so it answers only
+    this machine's own browser. The loopback bind keeps other machines out; these checks keep out
+    other websites open in that browser: a loopback Host stops DNS rebinding, a same-origin Origin
+    stops cross-site requests."""
+    if client_ip != "127.0.0.1":
+        return False
+    host = headers.get("Host", "")
+    origin = headers.get("Origin")
+    try:
+        if urllib.parse.urlparse("//" + host).hostname not in ("localhost", "127.0.0.1"):
+            return False
+        return origin is None or urllib.parse.urlparse(origin).netloc == host
+    except ValueError:  # malformed Host or Origin
+        return False
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=str(ROOT), **kw)
@@ -380,20 +395,59 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def parse_request(self):
+        """Runs before every do_* method, so no route can be added without this check."""
+        if not super().parse_request():
+            return False
+        if is_local_request(self.client_address[0], self.headers):
+            return True
+        self.close_connection = True
+        self.send_error(403, "only available from this machine")
+        return False
+
     def _json(self, obj, code=200):
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
+
+    def _relay_remote(self, body):
+        """Stream one completion from the remote model. Errors keep the provider's status, body and
+        Retry-After so the UI can decide whether to retry the step."""
+        try:
+            upstream = remote_provider.open_stream(body)
+        except urllib.error.HTTPError as e:
+            detail = e.read()
+            self.send_response(e.code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(detail)))
+            if e.headers.get("Retry-After"):
+                self.send_header("Retry-After", e.headers["Retry-After"])
+            self.end_headers()
+            self.wfile.write(detail)
+            return
+        except OSError as e:
+            return self._json({"error": {"message": f"could not reach the remote model: {e}"}}, 502)
+        with upstream:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                while chunk := upstream.read1(65536):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except OSError as e:
+                # Either side went away. Closing without a finish_reason tells the UI to retry.
+                log_app_event("remote_stream_ended_early", {"error": str(e)})
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/api/models":
             long_ctx_id = next(iter(CTX_SIZE_OVERRIDES), None)
-            return self._json({"models": list_models(), "chat_port": CHAT_PORT,
+            return self._json({"models": list_models() + [remote_provider.model_entry()], "chat_port": CHAT_PORT,
                                 "long_context_model_id": long_ctx_id,
                                 "long_context_size": CTX_SIZE_OVERRIDES.get(long_ctx_id)})
         if path == "/api/status":
@@ -450,12 +504,23 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     log_app_event("context_index_error", {"workspace_root": resolved, "error": str(e)})
             threading.Thread(target=_index, daemon=True).start()
             return self._json({"ok": True, "path": resolved})
+        if self.path == "/api/remote/chat/completions":
+            length = int(self.headers.get("Content-Length", 0))
+            return self._relay_remote(json.loads(self.rfile.read(length) or b"{}"))
         if self.path == "/api/context/assemble":
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
             workspace_root = body.get("workspace_root")
             session_id = body.get("session_id") or "default"
             messages = body.get("messages") or []
+            if body.get("append_only"):
+                limit = remote_provider.prompt_limit_tokens() if body.get("remote") else local_prompt_limit()
+                try:
+                    return self._json(assemble_append_only(
+                        messages, limit,
+                        body.get("compaction"), body.get("chars_per_token")))
+                except ContextOverflowPrevented as e:
+                    return self._json({"error": str(e), "overflow": True}, 413)
             if not workspace_root:
                 return self._json({"error": "workspace_root required"}, 400)
             try:
@@ -475,8 +540,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             args = body.get("arguments") or {}
             if not root or name not in agent_tools.DISPATCH:
                 return self._json({"error": f"unknown tool '{name}'"}, 400)
+            with state_lock:
+                remote = bool(body.get("remote")) or state["remote"]
+            # One read should not fill a small local window; the model pages through long files.
+            max_chars = agent_tools.MAX_READ_CHARS if remote else min(agent_tools.MAX_READ_CHARS, local_prompt_limit())
             try:
-                result = agent_tools.DISPATCH[name](root, args)
+                result = agent_tools.DISPATCH[name](root, args, remote, max_chars)
             except Exception as e:
                 result = {"error": f"tool '{name}' failed: {e}"}
             if result.get("error"):
@@ -512,7 +581,7 @@ def main():
     ap.add_argument("--port", type=int, default=8788)
     args = ap.parse_args()
     socketserver.TCPServer.allow_reuse_address = True
-    with socketserver.ThreadingTCPServer(("0.0.0.0", args.port), Handler) as httpd:
+    with socketserver.ThreadingTCPServer(("127.0.0.1", args.port), Handler) as httpd:
         print(f"SuperVRAM chat orchestrator on http://localhost:{args.port}  (models dir: {MODELS_DIR})")
         try:
             httpd.serve_forever()

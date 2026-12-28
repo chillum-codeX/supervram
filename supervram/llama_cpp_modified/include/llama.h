@@ -232,6 +232,13 @@ extern "C" {
         LLAMA_MOE_EXPERT_CACHE_POLICY_LFU = 1,
     };
 
+    // ASS: confidence-gated speculative prefetch for the classic/direct-io expert cache tier.
+    // OFF is a true no-op (identical behavior/output to a build without this field at all).
+    enum llama_moe_expert_scheduler {
+        LLAMA_MOE_EXPERT_SCHEDULER_OFF = 0,
+        LLAMA_MOE_EXPERT_SCHEDULER_ASS = 1,
+    };
+
     enum llama_context_type {
         LLAMA_CONTEXT_TYPE_DEFAULT = 0,
         LLAMA_CONTEXT_TYPE_MTP     = 1,
@@ -418,6 +425,7 @@ extern "C" {
         int32_t      moe_expert_cache_bias_mul; // 1 = multiplicative bias: resident experts score x(1+bias) instead of +bias (relative margin)
         float        moe_expert_cache_bias;   // cache-aware routing: added to the router score of experts resident in VRAM (0 = off; changes outputs)
         int32_t      moe_expert_zerocopy;     // 1 = experts stay in pinned host RAM (see --override-tensor ...=CUDA_Host) and GPU kernels read them in place
+        enum llama_moe_expert_scheduler moe_expert_scheduler; // OFF (default) = no behavior change; ASS = confidence-gated speculative prefetch (classic/direct-io tier only)
 
         // Keep the booleans together and at the end of the struct to avoid misalignment during copy-by-value.
         bool embeddings;  // if true, extract embeddings (together with logits)

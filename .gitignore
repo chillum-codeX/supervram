@@ -14,3 +14,4 @@ supervram/results/determinism-*.jsonl
 supervram/results/*.log
 supervram/*.log
 supervram/*.stdout.json
+supervram/chat/tuned.json
